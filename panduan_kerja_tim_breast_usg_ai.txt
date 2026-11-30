@@ -1,0 +1,70 @@
+====================================================================
+PANDUAN KERJA TIM — PROYEK AI BREAST USG (breast-usg-ai)
+====================================================================
+
+1. SETUP AWAL DI LAPTOP MASING-MASING
+--------------------------------------------------------------------
+- GitHub: 
+  Terima undangan (Accept Invitation) repository breast-usg-ai yang 
+  sudah dikirim.
+
+- Dataset: 
+  Download file dataset.zip yang dikirim di grup, lalu ekstrak ke dalam 
+  folder proyek sehingga strukturnya menjadi:
+  breast-usg-ai/dataset/ (berisi folder benign, malignant, dan normal).
+
+- Clone & Install: 
+  Buka terminal di VS Code dan jalankan perintah berikut secara berurutan:
+  git clone https://github.com/patrickstar-123/breast-usg-ai.git
+  cd breast-usg-ai
+  pip install -r requirements.txt
+
+
+2. ATURAN WAJIB GITHUB (AGAR TIDAK BENTROK KODE)
+--------------------------------------------------------------------
+- JANGAN edit atau push langsung ke branch main!
+- Sebelum mulai ngoding, buat branch masing-masing sesuai bagian tugas:
+  git checkout -b feature/nama-bagian
+
+- Setelah selesai mengerjakan kode, simpan dan upload ke GitHub:
+  git add .
+  git commit -m "feat: deskripsi singkat pekerjaan"
+  git push -u origin feature/nama-bagian
+
+- Setelah git push berhasil, buka halaman GitHub repository di browser 
+  dan buat Pull Request untuk digabungkan (merge) ke main.
+
+
+3. PEMBAGIAN TUGAS & DETAIL TEKNIS
+--------------------------------------------------------------------
+A. Data Pipeline (src/data_loader.py) -> [SELESAI & MERGED KE MAIN]
+   - Dataset otomatis dibagi 80:20 (624 gambar training & 156 gambar 
+     validation dengan ukuran 256x256 piksel), tidak perlu bagi folder 
+     manual.
+
+B. Bagian Klasifikasi (src/train_classifier.py)
+   - Branch  : feature/classifier-model
+   - Perintah: python -m src.train_classifier
+   - Info    : Proses berjalan 15 epoch (±1–10 menit tergantung spek). 
+               Hasil otomatis tersimpan di saved_models/busi_classifier.keras
+
+C. Bagian Segmentasi (src/train_segmenter.py)
+   - Branch  : feature/segmentation-model
+   - Perintah: python -m src.train_segmenter
+   - Info    : Proses berjalan 20 epoch (±2–15 menit tergantung spek). 
+               Hasil otomatis tersimpan di saved_models/busi_segmenter.keras
+
+D. Bagian Web App & Testing (src/predictor.py, app.py, tests/test_pipeline.py)
+   - Branch  : feature/web-and-testing
+   - Testing : python -m pytest
+   - Web UI  : python -m streamlit run app.py
+
+
+4. PENTING SETELAH TRAINING SELESAI
+--------------------------------------------------------------------
+- File model hasil training (.keras) sengaja diabaikan oleh .gitignore 
+  sehingga tidak otomatis ter-upload ke GitHub.
+- Setelah selesai menjalankan training, kirim file .keras dari folder 
+  saved_models/ ke grup tim (via Google Drive atau WhatsApp) agar anggota 
+  tim Web & Testing bisa langsung memakainya.
+====================================================================
