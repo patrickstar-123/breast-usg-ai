@@ -1,0 +1,9 @@
+tensorflow>=2.15.0
+opencv-python-headless
+numpy
+pandas
+scikit-learn
+matplotlib
+streamlit
+pillow
+pytest
