@@ -1,0 +1,7 @@
+venv/
+.venv/
+dataset/
+saved_models/*.keras
+__pycache__/
+*.pyc
+.pytest_cache/
