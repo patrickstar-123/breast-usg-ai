@@ -2,6 +2,8 @@ venv/
 .venv/
 dataset/
 saved_models/*.keras
+onnx_models/*.onnx
+onnx_models/*.npz
 __pycache__/
 *.pyc
 .pytest_cache/

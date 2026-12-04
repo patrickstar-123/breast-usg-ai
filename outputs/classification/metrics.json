@@ -1,6 +1,14 @@
 {
   "model_file": "saved_models\\busi_classifier.keras",
+  "model_sha256": "2fad07438f6d59ed3b87d54e4939a18b1944dabab6fd4fbe583939f86cfdda2c",
   "pretrained": true,
+  "calibration": {
+    "temperature": 1.504206,
+    "val_nll_before": 0.703731,
+    "val_nll_after": 0.666435,
+    "val_ece_before": 0.100163,
+    "val_ece_after": 0.053131
+  },
   "images": {
     "train": 530,
     "validation": 94,
@@ -8,48 +16,48 @@
   },
   "epochs_run": {
     "head": 10,
-    "fine_tune": 6
+    "fine_tune": 5
   },
-  "training_minutes": 3.1,
+  "training_minutes": 2.2,
   "test": {
-    "accuracy": 0.7564102564102564,
-    "macro_f1": 0.7591136591136592,
+    "accuracy": 0.7756410256410257,
+    "macro_f1": 0.7604556155657112,
     "per_class": {
       "normal": {
-        "precision": 0.6842105263157895,
-        "recall": 0.9629629629629629,
-        "f1-score": 0.8,
-        "support": 27.0
+        "precision": 0.65625,
+        "recall": 0.8076923076923077,
+        "f1-score": 0.7241379310344828,
+        "support": 26.0
       },
       "benign": {
-        "precision": 0.9344262295081968,
-        "recall": 0.6551724137931034,
-        "f1-score": 0.7702702702702703,
-        "support": 87.0
+        "precision": 0.8589743589743589,
+        "recall": 0.7613636363636364,
+        "f1-score": 0.8072289156626506,
+        "support": 88.0
       },
       "malignant": {
-        "precision": 0.6140350877192983,
-        "recall": 0.8333333333333334,
-        "f1-score": 0.7070707070707071,
+        "precision": 0.717391304347826,
+        "recall": 0.7857142857142857,
+        "f1-score": 0.75,
         "support": 42.0
       }
     },
-    "malignant_called_normal": 3,
+    "malignant_called_normal": 2,
     "confusion_matrix": [
       [
-        26,
-        0,
+        21,
+        4,
         1
       ],
       [
         9,
-        57,
-        21
+        67,
+        12
       ],
       [
-        3,
-        4,
-        35
+        2,
+        7,
+        33
       ]
     ]
   },

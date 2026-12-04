@@ -1,19 +1,45 @@
 """Tests for the BUSI pipeline. Run from the project root:
     python -m pytest -v
 
-Tests that need the dataset or the trained .keras files are skipped automatically
+Tests that need the real dataset or the trained .keras files are skipped automatically
 when those are missing, so the suite also runs on a fresh clone.
 """
+import json
 import os
 
+import cv2
 import numpy as np
 import pytest
 import tensorflow as tf
+from PIL import Image
 
-from src.data_loader import CLASSES, IMG_SIZE
-from src.predictor import BusiPredictor, overlay, preprocess
-from src.train_classifier import build_classifier
-from src.train_segmenter import build_unet, dice_coef, iou_coef
+from src.calibration import (
+    apply_temperature,
+    fit_temperature,
+    load_calibration,
+    save_calibration,
+    tune_review_thresholds,
+)
+from src.data_loader import (
+    CLASSES,
+    IMG_SIZE,
+    group_near_duplicates,
+    load_busi_dataset,
+    load_busi_splits,
+    load_combined_mask,
+)
+from src.evaluate_pipeline import evaluate_system
+from src.model_io import load_keras_model, record_model_checksum
+from src.predictor import (
+    BusiPredictor,
+    compute_gradcam,
+    disagreement_note,
+    overlay,
+    overlay_heatmap,
+    preprocess,
+)
+from src.train_classifier import FINE_TUNE_FROM_LAYER, build_classifier, unfreeze_from_block
+from src.train_segmenter import bce_dice_loss, build_unet, dice_coef, iou_coef, random_artifact_occlusion
 
 HAS_DATASET = all(os.path.isdir(os.path.join("dataset", c)) for c in CLASSES)
 HAS_MODELS = all(
@@ -24,6 +50,25 @@ HAS_MODELS = all(
 ONES = tf.ones((1, 4, 4, 1))                                                     # 16 lesion pixels
 ZEROS = tf.zeros((1, 4, 4, 1))                                                   # 0 lesion pixels
 TOP_HALF = tf.concat([tf.ones((1, 2, 4, 1)), tf.zeros((1, 2, 4, 1))], axis=1)   # 8 lesion pixels
+
+
+def _make_synthetic_busi(root):
+    """Create a tiny 30-image synthetic BUSI directory (including multi-mask and [1] filename)."""
+    for cls in CLASSES:
+        os.makedirs(os.path.join(root, cls), exist_ok=True)
+    for i in range(10):
+        for cls_idx, cls in enumerate(CLASSES):
+            stem = "benign [1]" if (cls == "benign" and i == 0) else f"{cls} ({i})"
+            img = np.full((64, 80, 3), 20 * i + cls_idx * 5, dtype=np.uint8)
+            cv2.imwrite(os.path.join(root, cls, f"{stem}.png"), img)
+            if cls != "normal":
+                m1 = np.zeros((64, 80), dtype=np.uint8)
+                m1[10:25, 10:25] = 255
+                cv2.imwrite(os.path.join(root, cls, f"{stem}_mask.png"), m1)
+                if i == 0:
+                    m2 = np.zeros((64, 80), dtype=np.uint8)
+                    m2[30:45, 30:45] = 255
+                    cv2.imwrite(os.path.join(root, cls, f"{stem}_mask_1.png"), m2)
 
 
 # ---------------------------------------------------------------------------
@@ -63,10 +108,71 @@ def test_classifier_outputs_probabilities():
 
 
 # ---------------------------------------------------------------------------
-# Predictor: preprocessing and the full image -> result path
+# Data loader: deterministic splits, manifests, multi-mask, corrupt file guards
+# ---------------------------------------------------------------------------
+def test_load_busi_splits_manifests_and_multimask(tmp_path):
+    ds_dir = tmp_path / "dataset"
+    splits_dir = tmp_path / "splits"
+    _make_synthetic_busi(str(ds_dir))
+
+    s1 = load_busi_splits(dataset_dir=str(ds_dir), splits_dir=str(splits_dir))
+    for name in ("train", "val", "test"):
+        assert (splits_dir / f"{name}.txt").exists()
+
+    s2 = load_busi_splits(dataset_dir=str(ds_dir), splits_dir=str(splits_dir))
+    for name in ("train", "val", "test"):
+        for arr_a, arr_b in zip(s1[name], s2[name]):
+            np.testing.assert_array_equal(arr_a, arr_b)
+
+    total = sum(len(s1[name][0]) for name in ("train", "val", "test"))
+    assert total == 30
+
+    merged = load_combined_mask(str(ds_dir / "benign" / "benign [1].png"), target_hw=(IMG_SIZE, IMG_SIZE))
+    assert set(np.unique(merged)) <= {0.0, 1.0}
+    assert merged[int(15 * IMG_SIZE / 64), int(15 * IMG_SIZE / 80)] == 1.0
+    assert merged[int(35 * IMG_SIZE / 64), int(35 * IMG_SIZE / 80)] == 1.0
+
+
+def test_load_busi_splits_rejects_overlapping_manifests(tmp_path):
+    ds_dir = tmp_path / "dataset"
+    splits_dir = tmp_path / "splits"
+    _make_synthetic_busi(str(ds_dir))
+    load_busi_splits(dataset_dir=str(ds_dir), splits_dir=str(splits_dir))
+
+    first_val = (splits_dir / "val.txt").read_text(encoding="utf-8").splitlines()[0]
+    with open(splits_dir / "test.txt", "a", encoding="utf-8") as f:
+        f.write(first_val + "\n")
+
+    with pytest.raises(ValueError, match="overlap"):
+        load_busi_splits(dataset_dir=str(ds_dir), splits_dir=str(splits_dir))
+
+
+def test_load_busi_dataset_and_corrupt_file_guards(tmp_path):
+    ds_dir = tmp_path / "dataset"
+    _make_synthetic_busi(str(ds_dir))
+
+    X_tr, X_va, M_tr, M_va, y_tr, y_va = load_busi_dataset(dataset_dir=str(ds_dir))
+    assert len(X_tr) + len(X_va) == 30
+    assert set(np.unique(M_tr)) <= {0.0, 1.0}
+
+    bad_img = ds_dir / "normal" / "corrupt.png"
+    bad_img.write_bytes(b"")
+    with pytest.raises(ValueError, match="corrupt.png"):
+        load_busi_splits(dataset_dir=str(ds_dir), splits_dir=None)
+    bad_img.unlink()
+
+    bad_mask = ds_dir / "normal" / "normal (0)_mask.png"
+    bad_mask.write_bytes(b"")
+    with pytest.raises(ValueError, match="normal \\(0\\)_mask\\.png"):
+        load_combined_mask(str(ds_dir / "normal" / "normal (0).png"))
+
+
+# ---------------------------------------------------------------------------
+# Predictor: preprocessing, overlay, checksum loading, end-to-end plumbing
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("shape,dtype", [
     ((300, 410), np.uint8),        # grayscale, odd size
+    ((300, 410, 1), np.uint8),     # single-channel 3D
     ((300, 410, 3), np.uint8),     # RGB
     ((300, 410, 4), np.uint8),     # RGBA (PNG with transparency)
     ((300, 410, 3), np.float32),   # already 0..1
@@ -82,6 +188,38 @@ def test_preprocess_matches_training_format(shape, dtype):
     assert 0.0 <= x.min() and x.max() <= 1.0
 
 
+def test_preprocess_dtype_ranges_and_validation():
+    f255 = np.full((64, 64, 3), 128.0, dtype=np.float32)
+    assert abs(float(preprocess(f255).mean()) - (128.0 / 255.0)) < 0.01
+
+    u16 = np.full((64, 64), 32768, dtype=np.uint16)
+    assert abs(float(preprocess(u16).mean()) - 0.5) < 0.01
+
+    for bad in (
+        np.zeros((10, 10, 2), dtype=np.uint8),
+        np.array([[[np.nan]]], dtype=np.float32),
+        np.full((10, 10, 3), -0.1, dtype=np.float32),
+        np.full((10, 10, 3), 300.0, dtype=np.float32),
+    ):
+        with pytest.raises(ValueError):
+            preprocess(bad)
+
+
+def test_preprocess_matches_data_loader_numerically(tmp_path):
+    rng = np.random.default_rng(7)
+    rgb = rng.integers(0, 256, (180, 220, 3), dtype=np.uint8)
+    png_path = tmp_path / "sample.png"
+    cv2.imwrite(str(png_path), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+
+    img_cv = cv2.cvtColor(cv2.imread(str(png_path), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+    from_loader = cv2.resize(img_cv, (IMG_SIZE, IMG_SIZE)).astype(np.float32) / 255.0
+
+    with Image.open(png_path) as pim:
+        from_preprocess = preprocess(np.array(pim.convert("RGB")))
+
+    np.testing.assert_allclose(from_loader, from_preprocess, atol=1e-6)
+
+
 def test_overlay_keeps_size_and_marks_pixels():
     img = np.zeros((100, 120, 3), dtype=np.uint8)
     mask = np.zeros((100, 120), dtype=bool)
@@ -90,6 +228,30 @@ def test_overlay_keeps_size_and_marks_pixels():
     assert out.shape == img.shape
     assert out[45, 60].sum() > 0          # inside the mask is coloured
     assert out[5, 5].sum() == 0           # far outside stays untouched
+
+
+def test_overlay_edge_cases():
+    tiny = np.zeros((1, 1, 1), dtype=np.uint8)
+    out = overlay(tiny, np.array([[True]]))
+    assert out.shape == (1, 1, 3)
+
+    with pytest.raises(ValueError):
+        overlay(np.zeros((10, 10, 3), dtype=np.uint8), np.zeros((8, 8), dtype=bool))
+
+
+def test_model_io_checksum_roundtrip_and_mismatch(tmp_path):
+    seg_path = tmp_path / "seg.keras"
+    checksums_path = tmp_path / "checksums.json"
+    build_unet(base_filters=4).save(seg_path)
+
+    digest = record_model_checksum(str(seg_path), checksums_path=str(checksums_path))
+    assert len(digest) == 64
+    loaded = load_keras_model(str(seg_path), checksums_path=str(checksums_path))
+    assert loaded is not None
+
+    checksums_path.write_text(json.dumps({"seg.keras": "0" * 64}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Checksum mismatch"):
+        load_keras_model(str(seg_path), checksums_path=str(checksums_path))
 
 
 def test_predictor_end_to_end_with_tiny_models(tmp_path):
@@ -109,8 +271,6 @@ def test_predictor_end_to_end_with_tiny_models(tmp_path):
 
 
 def test_review_rules():
-    from src.predictor import disagreement_note
-
     assert disagreement_note("malignant", 0.10, 0.90) is None              # confident + lesion found: agree
     assert disagreement_note("normal", 0.0, 0.95) is None                  # confident normal, nothing found
     assert "Low confidence" in disagreement_note("benign", 0.10, 0.45)      # unsure classifier -> review
@@ -123,13 +283,329 @@ def test_predictor_explains_missing_model_files(tmp_path):
         BusiPredictor(str(tmp_path / "nope.keras"), str(tmp_path / "nope2.keras"))
 
 
+def test_evaluate_system_outputs_metrics_and_missed_cases(tmp_path):
+    class DummyModel:
+        def __init__(self, out):
+            self._out = out
+
+        def predict(self, x, batch_size=16, verbose=0):
+            return self._out
+
+    # 4 cases: [malignant rescued, malignant missed, normal ok, benign ok]
+    X = np.zeros((4, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32)
+    M = np.zeros((4, IMG_SIZE, IMG_SIZE, 1), dtype=np.float32)
+    M[0, 50:100, 50:100, 0] = 1.0
+    M[1, 50:100, 50:100, 0] = 1.0
+    M[3, 50:100, 50:100, 0] = 1.0
+    y = np.array([2, 2, 0, 1], dtype=np.int32)
+
+    probs = np.array([
+        [0.85, 0.10, 0.05],  # malignant called normal (conf 0.85) -> rescued by mask
+        [0.85, 0.10, 0.05],  # malignant called normal (conf 0.85) -> missed (empty mask)
+        [0.90, 0.05, 0.05],  # normal called normal -> ok
+        [0.05, 0.90, 0.05],  # benign called benign -> ok
+    ], dtype=np.float32)
+    seg_out = np.zeros((4, IMG_SIZE, IMG_SIZE, 1), dtype=np.float32)
+    seg_out[0, 50:100, 50:100, 0] = 0.9
+    seg_out[3, 50:100, 50:100, 0] = 0.9
+
+    metrics = evaluate_system(X, M, y, DummyModel(probs), DummyModel(seg_out), out_dir=str(tmp_path))
+    assert (tmp_path / "metrics.json").exists()
+    assert (tmp_path / "missed_cases.png").exists()
+    assert metrics["malignant_called_normal"] == 2
+    assert metrics["malignant_called_normal_but_flagged"] == 1
+    assert metrics["malignant_missed_by_whole_system"] == 1
+    assert metrics["normal_images_flagged"] == 0
+
+
+def test_calibration_temperature_scaling_and_roundtrip(tmp_path):
+    # Overconfident wrong predictions should be softened (T > 1) by fit_temperature
+    val_probs = np.array([
+        [0.95, 0.03, 0.02],
+        [0.02, 0.95, 0.03],
+        [0.90, 0.08, 0.02],  # wrong if true=1 -> high NLL when overconfident
+        [0.02, 0.03, 0.95],
+    ], dtype=np.float32)
+    y_val = np.array([0, 1, 1, 2], dtype=np.int32)
+
+    cal = fit_temperature(val_probs, y_val)
+    assert cal["temperature"] > 1.0
+    assert cal["val_nll_after"] <= cal["val_nll_before"]
+
+    scaled = apply_temperature(val_probs, cal["temperature"])
+    np.testing.assert_allclose(scaled.sum(axis=1), 1.0, atol=1e-5)
+
+    cal_path = tmp_path / "calibration.json"
+    save_calibration(cal, str(cal_path))
+    loaded = load_calibration(str(cal_path))
+    assert loaded["calibrated"] is True
+    assert loaded["temperature"] == pytest.approx(cal["temperature"])
+
+
+def test_tune_review_thresholds_on_validation():
+    val_probs = np.array([
+        [0.05, 0.70, 0.25],  # true malignant called benign (P(mal)=0.25)
+        [0.90, 0.05, 0.05],  # true normal
+    ], dtype=np.float32)
+    val_masks = np.zeros((2, 16, 16, 1), dtype=np.float32)
+    val_masks[0, 2:6, 2:6, 0] = 0.9
+    y_val = np.array([2, 0], dtype=np.int32)
+
+    tuned = tune_review_thresholds(val_probs, val_masks, y_val, CLASSES)
+    assert tuned["val_malignant_unflagged_errors"] == 0
+    assert tuned["benign_malignant_review_threshold"] <= 0.25
+
+
+def test_review_rules_borderline_malignant_and_peak_prob():
+    # Benign with elevated P(malignant)=0.25 -> flagged as borderline malignancy risk
+    note = disagreement_note(
+        "benign",
+        0.10,
+        0.70,
+        probabilities={"normal": 0.05, "benign": 0.70, "malignant": 0.25},
+    )
+    assert note is not None and "Borderline malignancy" in note
+
+    # Normal classification with tiny (<0.5%) area but high peak probability -> flagged
+    note_small = disagreement_note("normal", 0.001, 0.85, peak_mask_prob=0.85)
+    assert note_small is not None and "disagree" in note_small
+
+
+def test_near_duplicate_grouping_keeps_duplicates_in_same_split(tmp_path):
+    ds_dir = tmp_path / "dataset"
+    splits_dir = tmp_path / "splits"
+    for cls in CLASSES:
+        os.makedirs(ds_dir / cls, exist_ok=True)
+
+    rng = np.random.default_rng(42)
+    base_pattern = rng.integers(0, 256, (64, 64), dtype=np.uint8)
+    entries = []
+    for i in range(6):
+        for cls in CLASSES:
+            if cls == "benign" and i < 2:
+                # Two identical copies in benign: must stay in the exact same split
+                arr = base_pattern.copy()
+            else:
+                arr = rng.integers(0, 256, (64, 64), dtype=np.uint8)
+            p = ds_dir / cls / f"{cls}_{i}.png"
+            cv2.imwrite(str(p), arr)
+            entries.append((f"{cls}/{cls}_{i}.png", str(p), CLASSES.index(cls)))
+
+    gids = group_near_duplicates(entries)
+    b0 = entries.index((f"benign/benign_0.png", str(ds_dir / "benign" / "benign_0.png"), 1))
+    b1 = entries.index((f"benign/benign_1.png", str(ds_dir / "benign" / "benign_1.png"), 1))
+    assert gids[b0] == gids[b1]
+
+    load_busi_splits(dataset_dir=str(ds_dir), splits_dir=str(splits_dir), deduplicate=True)
+    split_membership = {}
+    for name in ("train", "val", "test"):
+        for line in (splits_dir / f"{name}.txt").read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                split_membership[line.strip()] = name
+    assert split_membership["benign/benign_0.png"] == split_membership["benign/benign_1.png"]
+
+
+def test_unet_groupnorm_and_per_image_bce_dice_loss():
+    model = build_unet(base_filters=4)
+    assert any(isinstance(l, tf.keras.layers.GroupNormalization) for l in model.layers)
+    assert not any(isinstance(l, tf.keras.layers.BatchNormalization) for l in model.layers)
+
+    y_true = tf.concat([ONES, ZEROS], axis=0)
+    y_pred = tf.concat([TOP_HALF, ZEROS], axis=0)
+    loss_val = float(bce_dice_loss(y_true, y_pred))
+    assert np.isfinite(loss_val) and loss_val >= 0.0
+
+    occluded = random_artifact_occlusion(tf.zeros((64, 64, 3), dtype=tf.float32))
+    assert occluded.shape == (64, 64, 3)
+
+
+def test_classifier_unfreeze_from_block_keeps_bn_frozen():
+    _, base = build_classifier(pretrained=False)
+    start_idx = unfreeze_from_block(base, FINE_TUNE_FROM_LAYER)
+    assert start_idx > 0
+    for idx, layer in enumerate(base.layers):
+        if idx < start_idx or isinstance(layer, tf.keras.layers.BatchNormalization):
+            assert not layer.trainable
+    assert any(
+        layer.trainable and not isinstance(layer, tf.keras.layers.BatchNormalization)
+        for layer in base.layers[start_idx:]
+    )
+
+
+def test_gradcam_and_heatmap_overlay(tmp_path):
+    cls_path, seg_path = tmp_path / "cls.keras", tmp_path / "seg.keras"
+    cls_model, _ = build_classifier(pretrained=False)
+    cls_model.save(cls_path)
+    build_unet(base_filters=4).save(seg_path)
+
+    x = np.random.default_rng(3).random((1, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32)
+    cam = compute_gradcam(cls_model, x)
+    assert cam.shape == (IMG_SIZE, IMG_SIZE)
+    assert 0.0 <= float(cam.min()) and float(cam.max()) <= 1.0
+
+    predictor = BusiPredictor(str(cls_path), str(seg_path))
+    img = np.random.default_rng(4).integers(0, 256, (120, 160, 3), dtype=np.uint8)
+    res = predictor.predict(img, return_gradcam=True)
+    assert res["gradcam"].shape == (120, 160)
+    hm_img = overlay_heatmap(img, res["gradcam"])
+    assert hm_img.shape == (120, 160, 3) and hm_img.dtype == np.uint8
+
+
+def test_analytical_gradcam_matches_tensorflow_gradient_tape():
+    cls_model, _ = build_classifier(pretrained=False)
+    x = np.random.default_rng(11).random((1, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32)
+
+    target_idx = next(i for i, l in enumerate(cls_model.layers) if isinstance(l, tf.keras.Model))
+    h = tf.convert_to_tensor(x, dtype=tf.float32)
+    for layer in cls_model.layers[:target_idx]:
+        if not isinstance(layer, tf.keras.layers.InputLayer):
+            h = layer(h, training=False)
+    conv_out = cls_model.layers[target_idx](h, training=False)
+    y = conv_out
+    for layer in cls_model.layers[target_idx + 1 :]:
+        y = layer(y, training=False)
+    probs = y.numpy()[0]
+    class_idx = int(np.argmax(probs))
+
+    dense_layers = [l for l in cls_model.layers[target_idx + 1 :] if isinstance(l, tf.keras.layers.Dense)]
+    w1, b1 = dense_layers[0].get_weights()
+    w2, _ = dense_layers[1].get_weights()
+
+    from src.onnx_predictor import compute_analytical_gradcam
+
+    cam_tf = compute_gradcam(cls_model, x, class_idx=class_idx)
+    cam_np = compute_analytical_gradcam(conv_out.numpy(), class_idx, w1, b1, w2, probs=probs)
+    np.testing.assert_allclose(cam_np, cam_tf, atol=1e-4)
+
+
+def test_fastapi_health_predict_auth_and_errors():
+    import io
+    from fastapi.testclient import TestClient
+    import api.server as srv
+
+    class StubPredictor:
+        is_calibrated = True
+        gradcam_available = True
+
+        def predict(self, image, return_gradcam=False):
+            h, w = image.shape[:2]
+            mask = np.zeros((h, w), dtype=bool)
+            mask[10:20, 10:20] = True
+            out = {
+                "label": "malignant",
+                "confidence": 0.88,
+                "probabilities": {"normal": 0.04, "benign": 0.08, "malignant": 0.88},
+                "mask": mask,
+                "lesion_area_pct": float(mask.mean() * 100),
+                "note": None,
+                "calibrated": True,
+                "temperature": 1.5,
+            }
+            if return_gradcam:
+                out["gradcam"] = np.full((h, w), 0.5, dtype=np.float32)
+            return out
+
+    old_pred = getattr(srv.app.state, "predictor", None)
+    old_key = os.environ.get("BUSI_API_KEY")
+    try:
+        os.environ.pop("BUSI_API_KEY", None)
+        client = TestClient(srv.app)
+        srv.app.state.predictor = StubPredictor()
+
+        r_health = client.get("/health")
+        assert r_health.status_code == 200
+        assert r_health.json()["models_loaded"] is True
+
+        buf = io.BytesIO()
+        Image.new("RGB", (60, 40), color=(80, 90, 100)).save(buf, format="PNG")
+        r_pred = client.post(
+            "/predict",
+            files={"file": ("scan.png", buf.getvalue(), "image/png")},
+            data={"return_gradcam": "true"},
+        )
+        assert r_pred.status_code == 200
+        body = r_pred.json()
+        assert body["label"] == "malignant"
+        assert body["gradcam_png_b64"] is not None
+
+        r_bad = client.post(
+            "/predict",
+            files={"file": ("bad.png", b"not-a-png", "image/png")},
+        )
+        assert r_bad.status_code == 400
+
+        os.environ["BUSI_API_KEY"] = "secret-key"
+        assert client.post(
+            "/predict", files={"file": ("scan.png", buf.getvalue(), "image/png")}
+        ).status_code == 401
+        assert client.post(
+            "/predict",
+            files={"file": ("scan.png", buf.getvalue(), "image/png")},
+            headers={"X-API-Key": "secret-key"},
+        ).status_code == 200
+    finally:
+        srv.app.state.predictor = old_pred
+        if old_key is None:
+            os.environ.pop("BUSI_API_KEY", None)
+        else:
+            os.environ["BUSI_API_KEY"] = old_key
+
+
+def test_remote_api_client_roundtrip():
+    import types
+    from fastapi.testclient import TestClient
+    import api.server as srv
+    import src.api_client as ac
+
+    class StubPredictor:
+        is_calibrated = True
+        gradcam_available = True
+
+        def predict(self, image, return_gradcam=False):
+            h, w = image.shape[:2]
+            mask = np.zeros((h, w), dtype=bool)
+            mask[5:15, 5:15] = True
+            return {
+                "label": "benign",
+                "confidence": 0.77,
+                "probabilities": {"normal": 0.10, "benign": 0.77, "malignant": 0.13},
+                "mask": mask,
+                "lesion_area_pct": float(mask.mean() * 100),
+                "note": None,
+                "calibrated": True,
+                "temperature": 1.2,
+                "gradcam": np.full((h, w), 0.4, dtype=np.float32) if return_gradcam else None,
+            }
+
+    old_pred = getattr(srv.app.state, "predictor", None)
+    old_post = ac.requests.post
+    try:
+        client = TestClient(srv.app)
+        srv.app.state.predictor = StubPredictor()
+
+        def fake_post(url, files=None, data=None, headers=None, timeout=None):
+            path = "/" + url.split("://", 1)[1].split("/", 1)[1]
+            fname, fobj, ctype = files["file"]
+            resp = client.post(path, files={"file": (fname, fobj.read(), ctype)}, data=data, headers=headers)
+            return types.SimpleNamespace(status_code=resp.status_code, text=resp.text, json=resp.json)
+
+        ac.requests.post = fake_post
+        remote = ac.RemoteBusiPredictor("http://example.invalid")
+        img = np.zeros((45, 70, 3), dtype=np.uint8)
+        res = remote.predict(img, return_gradcam=True)
+        assert res["label"] == "benign"
+        assert res["mask"].shape == (45, 70) and res["mask"].dtype == bool
+        assert res["gradcam"].shape == (45, 70) and res["gradcam"].dtype == np.float32
+    finally:
+        ac.requests.post = old_post
+        srv.app.state.predictor = old_pred
+
+
 # ---------------------------------------------------------------------------
 # Real data and real trained models (skipped when not available)
 # ---------------------------------------------------------------------------
 @pytest.mark.skipif(not HAS_DATASET, reason="dataset/ folder not present")
 def test_data_loader_split_and_masks():
-    from src.data_loader import load_busi_dataset
-
     X_train, X_val, M_train, M_val, y_train, y_val = load_busi_dataset()
     assert (len(X_train), len(X_val)) == (624, 156)
     assert X_train.shape[1:] == (IMG_SIZE, IMG_SIZE, 3) and M_train.shape[1:] == (IMG_SIZE, IMG_SIZE, 1)
@@ -143,8 +619,6 @@ def test_data_loader_split_and_masks():
 @pytest.mark.skipif(not (HAS_DATASET and HAS_MODELS), reason="needs dataset/ and both trained models")
 def test_trained_models_on_a_real_malignant_image():
     import glob
-
-    import cv2
 
     path = sorted(p for p in glob.glob(os.path.join("dataset", "malignant", "*.png")) if "_mask" not in p)[0]
     image = cv2.cvtColor(cv2.imread(path), cv2.COLOR_BGR2RGB)

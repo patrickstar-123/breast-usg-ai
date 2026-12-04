@@ -10,101 +10,152 @@ import cv2
 import numpy as np
 import tensorflow as tf
 
+from src.calibration import apply_temperature, default_calibration_path, load_calibration
 from src.data_loader import CLASSES, IMG_SIZE
+from src.image_utils import (
+    BENIGN_MALIGNANT_REVIEW_THRESHOLD,
+    MASK_THRESHOLD,
+    MIN_CONFIDENCE,
+    MIN_LESION_AREA,
+    MIN_PEAK_MASK_PROB,
+    _to_rgb_uint8,
+    disagreement_note,
+    overlay,
+    overlay_heatmap,
+    preprocess,
+)
+from src.model_io import load_keras_model
 
 CLASSIFIER_PATH = os.path.join("saved_models", "busi_classifier.keras")
 SEGMENTER_PATH = os.path.join("saved_models", "busi_segmenter.keras")
-MASK_THRESHOLD = 0.5      # a pixel counts as lesion when the segmenter is >50% sure
-MIN_LESION_AREA = 0.005   # below 0.5% of the image we treat the mask as "nothing found"
-MIN_CONFIDENCE = 0.60     # fixed in advance (not tuned on the test set): below this, ask a human
+
+__all__ = [
+    "BENIGN_MALIGNANT_REVIEW_THRESHOLD",
+    "BusiPredictor",
+    "CLASSIFIER_PATH",
+    "MASK_THRESHOLD",
+    "MIN_CONFIDENCE",
+    "MIN_LESION_AREA",
+    "MIN_PEAK_MASK_PROB",
+    "SEGMENTER_PATH",
+    "_to_rgb_uint8",
+    "compute_gradcam",
+    "disagreement_note",
+    "overlay",
+    "overlay_heatmap",
+    "preprocess",
+]
 
 
-def preprocess(image):
-    """Any image -> (256, 256, 3) float32 in 0..1, exactly like data_loader prepares training data.
+def compute_gradcam(classifier, x_preprocessed, class_idx=None):
+    """Compute a normalized (IMG_SIZE, IMG_SIZE) Grad-CAM map from the classifier backbone."""
+    x_tensor = tf.convert_to_tensor(x_preprocessed, dtype=tf.float32)
+    if x_tensor.ndim == 3:
+        x_tensor = x_tensor[None]
 
-    Accepts grayscale (H, W), (H, W, 1), RGB (H, W, 3) or RGBA (H, W, 4); uint8 0..255 or float 0..1.
-    """
-    img = np.asarray(image)
-    if img.dtype != np.uint8:
-        img = (np.clip(img, 0, 1) * 255).round().astype(np.uint8)
-    if img.ndim == 2:
-        img = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
-    elif img.shape[-1] == 1:
-        img = cv2.cvtColor(img[..., 0], cv2.COLOR_GRAY2RGB)
-    elif img.shape[-1] == 4:
-        img = cv2.cvtColor(img, cv2.COLOR_RGBA2RGB)
-    img = cv2.resize(img, (IMG_SIZE, IMG_SIZE))
-    return img.astype(np.float32) / 255.0
+    target_layer_idx = None
+    for idx, layer in enumerate(classifier.layers):
+        if isinstance(layer, tf.keras.Model):
+            target_layer_idx = idx
+            break
+    if target_layer_idx is None:
+        for idx, layer in enumerate(classifier.layers):
+            out_shape = getattr(getattr(layer, "output", None), "shape", None)
+            if out_shape is not None and len(out_shape) == 4 and idx > 0:
+                target_layer_idx = idx
+    if target_layer_idx is None:
+        raise ValueError("Could not locate a 4D convolutional backbone layer for Grad-CAM.")
 
+    h = x_tensor
+    for layer in classifier.layers[:target_layer_idx]:
+        if isinstance(layer, tf.keras.layers.InputLayer):
+            continue
+        h = layer(h, training=False)
 
-def overlay(image, mask, color=(230, 57, 70), alpha=0.35):
-    """Draw the mask on the image: a transparent fill plus a solid outline. Returns RGB uint8."""
-    img = np.asarray(image)
-    if img.dtype != np.uint8:
-        img = (np.clip(img, 0, 1) * 255).round().astype(np.uint8)
-    if img.ndim == 2 or img.shape[-1] == 1:
-        img = cv2.cvtColor(img.squeeze(), cv2.COLOR_GRAY2RGB)
-    elif img.shape[-1] == 4:
-        img = cv2.cvtColor(img, cv2.COLOR_RGBA2RGB)
-    out = img.copy()
-    m = mask.astype(bool)
-    out[m] = (out[m] * (1 - alpha) + np.array(color) * alpha).astype(np.uint8)
-    contours, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    thickness = max(1, round(max(img.shape[:2]) / 250))
-    cv2.drawContours(out, contours, -1, color, thickness)
-    return out
+    with tf.GradientTape() as tape:
+        conv_out = classifier.layers[target_layer_idx](h, training=False)
+        tape.watch(conv_out)
+        y = conv_out
+        for layer in classifier.layers[target_layer_idx + 1 :]:
+            y = layer(y, training=False)
+        if class_idx is None:
+            class_idx = int(tf.argmax(y[0]).numpy())
+        score = y[:, class_idx]
 
+    grads = tape.gradient(score, conv_out)
+    if grads is None:
+        return np.zeros((IMG_SIZE, IMG_SIZE), dtype=np.float32)
 
-def disagreement_note(label, lesion_area, confidence=1.0):
-    """When the system is unsure, say so honestly instead of hiding it: that case needs a human.
-
-    Two reasons to ask for review:
-      1. The classifier itself is unsure (top probability below MIN_CONFIDENCE).
-      2. The two models, trained separately, disagree about whether there is a lesion.
-    Returns None when neither applies.
-    """
-    if confidence < MIN_CONFIDENCE:
-        return f"Low confidence ({confidence:.0%}): the classifier is unsure. Needs review."
-    found_lesion = lesion_area >= MIN_LESION_AREA
-    if label == "normal" and found_lesion:
-        return "Models disagree: classified as normal, but the segmenter marked a region. Needs review."
-    if label != "normal" and not found_lesion:
-        return "Models disagree: classified as a lesion, but the segmenter could not locate it. Needs review."
-    return None
+    weights = tf.reduce_mean(grads, axis=(1, 2), keepdims=True)
+    cam = tf.reduce_sum(weights * conv_out, axis=-1)[0]
+    cam = tf.nn.relu(cam).numpy()
+    max_val = float(cam.max())
+    if max_val > 1e-8:
+        cam = cam / max_val
+    return cv2.resize(cam.astype(np.float32), (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_LINEAR)
 
 
 class BusiPredictor:
-    def __init__(self, classifier_path=CLASSIFIER_PATH, segmenter_path=SEGMENTER_PATH):
-        for path in (classifier_path, segmenter_path):
-            if not os.path.exists(path):
-                raise FileNotFoundError(
-                    f"{path} not found. Train it first (python -m src.train_classifier / "
-                    "python -m src.train_segmenter) or put the .keras file from the team there."
-                )
-        # compile=False: we only predict, so the custom training loss is not needed
-        self.classifier = tf.keras.models.load_model(classifier_path, compile=False)
-        self.segmenter = tf.keras.models.load_model(segmenter_path, compile=False)
+    def __init__(
+        self,
+        classifier_path=CLASSIFIER_PATH,
+        segmenter_path=SEGMENTER_PATH,
+        checksums_path=None,
+        calibration_path=None,
+    ):
+        self.classifier = load_keras_model(classifier_path, checksums_path=checksums_path)
+        self.segmenter = load_keras_model(segmenter_path, checksums_path=checksums_path)
 
-    def predict(self, image):
+        cal_path = calibration_path or default_calibration_path(classifier_path)
+        cal = load_calibration(cal_path)
+        self.temperature = float(cal.get("temperature", 1.0))
+        self.is_calibrated = bool(cal.get("calibrated", False))
+        self.min_confidence = float(cal.get("min_confidence", MIN_CONFIDENCE))
+        self.min_lesion_area = float(cal.get("min_lesion_area", MIN_LESION_AREA))
+        self.min_peak_mask_prob = float(cal.get("min_peak_mask_prob", MIN_PEAK_MASK_PROB))
+        self.benign_malignant_review_threshold = float(
+            cal.get("benign_malignant_review_threshold", BENIGN_MALIGNANT_REVIEW_THRESHOLD)
+        )
+
+    def predict(self, image, return_gradcam=False):
         original = np.asarray(image)
         height, width = original.shape[:2]
         x = preprocess(original)[None]  # add the batch dimension: (1, 256, 256, 3)
 
-        probs = self.classifier(x, training=False).numpy()[0]
+        raw_probs = self.classifier(x, training=False).numpy()[0]
+        probs = apply_temperature(raw_probs[None], self.temperature)[0]
         mask_prob = self.segmenter(x, training=False).numpy()[0, ..., 0]
         mask = mask_prob > MASK_THRESHOLD
         lesion_area = float(mask.mean())
+        peak_mask_prob = float(mask_prob.max())
 
         label = CLASSES[int(probs.argmax())]
-        note = disagreement_note(label, lesion_area, float(probs.max()))
+        prob_dict = {c: float(p) for c, p in zip(CLASSES, probs)}
+        note = disagreement_note(
+            label,
+            lesion_area,
+            float(probs.max()),
+            probabilities=prob_dict,
+            peak_mask_prob=peak_mask_prob,
+            min_confidence=self.min_confidence,
+            min_lesion_area=self.min_lesion_area,
+            min_peak_mask_prob=self.min_peak_mask_prob,
+            benign_malignant_review_threshold=self.benign_malignant_review_threshold,
+        )
 
         # Resize the mask back to the uploaded image's own size for display
         mask_full = cv2.resize(mask.astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST)
-        return {
+        result = {
             "label": label,
             "confidence": float(probs.max()),
-            "probabilities": {c: float(p) for c, p in zip(CLASSES, probs)},
+            "probabilities": prob_dict,
             "mask": mask_full.astype(bool),
             "lesion_area_pct": lesion_area * 100,
             "note": note,
+            "calibrated": self.is_calibrated,
+            "temperature": self.temperature,
         }
+        if return_gradcam:
+            cam = compute_gradcam(self.classifier, x, class_idx=int(probs.argmax()))
+            result["gradcam"] = cv2.resize(cam, (width, height), interpolation=cv2.INTER_LINEAR)
+        return result

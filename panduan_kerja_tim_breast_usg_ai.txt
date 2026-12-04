@@ -4,16 +4,16 @@ PANDUAN KERJA TIM — PROYEK AI BREAST USG (breast-usg-ai)
 
 1. SETUP AWAL DI LAPTOP MASING-MASING
 --------------------------------------------------------------------
-- GitHub: 
-  Terima undangan (Accept Invitation) repository breast-usg-ai yang 
+- GitHub:
+  Terima undangan (Accept Invitation) repository breast-usg-ai yang
   sudah dikirim.
 
-- Dataset: 
-  Download file dataset.zip yang dikirim di grup, lalu ekstrak ke dalam 
+- Dataset:
+  Download file dataset.zip yang dikirim di grup, lalu ekstrak ke dalam
   folder proyek sehingga strukturnya menjadi:
   breast-usg-ai/dataset/ (berisi folder benign, malignant, dan normal).
 
-- Clone & Install: 
+- Clone & Install:
   Buka terminal di VS Code dan jalankan perintah berikut secara berurutan:
   git clone https://github.com/patrickstar-123/breast-usg-ai.git
   cd breast-usg-ai
@@ -23,48 +23,62 @@ PANDUAN KERJA TIM — PROYEK AI BREAST USG (breast-usg-ai)
 2. ATURAN WAJIB GITHUB (AGAR TIDAK BENTROK KODE)
 --------------------------------------------------------------------
 - JANGAN edit atau push langsung ke branch main!
-- Sebelum mulai ngoding, buat branch masing-masing sesuai bagian tugas:
-  git checkout -b feature/nama-bagian
+- Sebelum mulai ngoding, buat branch masing-masing untuk perubahan baru:
+  git checkout -b fix/nama-perbaikan   (atau feature/nama-fitur)
 
 - Setelah selesai mengerjakan kode, simpan dan upload ke GitHub:
   git add .
   git commit -m "feat: deskripsi singkat pekerjaan"
-  git push -u origin feature/nama-bagian
+  git push -u origin <nama-branch>
 
-- Setelah git push berhasil, buka halaman GitHub repository di browser 
+- Setelah git push berhasil, buka halaman GitHub repository di browser
   dan buat Pull Request untuk digabungkan (merge) ke main.
 
 
-3. PEMBAGIAN TUGAS & DETAIL TEKNIS
+3. RINGKASAN MODUL & PERINTAH (SUDAH TERGABUNG DI MAIN)
 --------------------------------------------------------------------
-A. Data Pipeline (src/data_loader.py) -> [SELESAI & MERGED KE MAIN]
-   - Dataset otomatis dibagi 80:20 (624 gambar training & 156 gambar 
-     validation dengan ukuran 256x256 piksel), tidak perlu bagi folder 
-     manual.
+A. Data Pipeline & Split Manifest (src/data_loader.py)
+   - Perintah: python -m src.data_loader
+   - Info    : Membaca dataset secara terurut (deterministik),
+               menggabungkan multi-mask dengan INTER_NEAREST, dan
+               membuat/membaca manifest di folder splits/
+               (train.txt: 530 gambar, val.txt: 94 gambar,
+               test.txt: 156 gambar; ukuran 256x256 piksel).
 
 B. Bagian Klasifikasi (src/train_classifier.py)
-   - Branch  : feature/classifier-model
    - Perintah: python -m src.train_classifier
-   - Info    : Proses berjalan 15 epoch (±1–10 menit tergantung spek). 
-               Hasil otomatis tersimpan di saved_models/busi_classifier.keras
+   - Info    : Transfer learning MobileNetV2 2 fase (10 epoch head +
+               hingga 10 epoch fine-tuning dengan early stopping,
+               ±5–15 menit di CPU).
+               Hasil: saved_models/busi_classifier.keras &
+               outputs/classification/
 
 C. Bagian Segmentasi (src/train_segmenter.py)
-   - Branch  : feature/segmentation-model
    - Perintah: python -m src.train_segmenter
-   - Info    : Proses berjalan 20 epoch (±2–15 menit tergantung spek). 
-               Hasil otomatis tersimpan di saved_models/busi_segmenter.keras
+   - Info    : U-Net (hingga 40 epoch dengan early stopping &
+               ReduceLROnPlateau, ±25–40 menit di CPU).
+               Hasil: saved_models/busi_segmenter.keras &
+               outputs/segmentation/
 
-D. Bagian Web App & Testing (src/predictor.py, app.py, tests/test_pipeline.py)
-   - Branch  : feature/web-and-testing
-   - Testing : python -m pytest
+D. Evaluasi Sistem Gabungan (src/evaluate_pipeline.py)
+   - Perintah: python -m src.evaluate_pipeline
+   - Info    : Mengevaluasi gabungan classifier + segmenter + aturan
+               "needs review" pada 156 gambar test.
+               Hasil: outputs/pipeline/
+
+E. Web App & Testing (src/predictor.py, app.py, tests/test_pipeline.py)
+   - Testing : python -m pytest -v
    - Web UI  : python -m streamlit run app.py
 
 
 4. PENTING SETELAH TRAINING SELESAI
 --------------------------------------------------------------------
-- File model hasil training (.keras) sengaja diabaikan oleh .gitignore 
+- File model hasil training (.keras) sengaja diabaikan oleh .gitignore
   sehingga tidak otomatis ter-upload ke GitHub.
-- Setelah selesai menjalankan training, kirim file .keras dari folder 
-  saved_models/ ke grup tim (via Google Drive atau WhatsApp) agar anggota 
-  tim Web & Testing bisa langsung memakainya.
+- Pastikan semua anggota memakai manifest splits/train.txt, val.txt,
+  dan test.txt yang sama (commit atau bagikan folder splits/ bersama
+  file .keras) agar test set tidak pernah tercampur dengan data latih.
+- Setelah selesai menjalankan training, kirim file .keras dari folder
+  saved_models/ ke grup tim (via Google Drive atau WhatsApp) agar anggota
+  tim lain bisa langsung menjalankan evaluasi atau Streamlit app.
 ====================================================================

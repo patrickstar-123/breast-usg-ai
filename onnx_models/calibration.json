@@ -1,0 +1,14 @@
+{
+  "benign_malignant_review_threshold": 0.2,
+  "calibrated": true,
+  "min_lesion_area": 0.002,
+  "min_peak_mask_prob": 0.8,
+  "temperature": 1.504206,
+  "val_ece_after": 0.053131,
+  "val_ece_before": 0.100163,
+  "val_malignant_unflagged_errors": 2,
+  "val_nll_after": 0.666435,
+  "val_nll_before": 0.703731,
+  "val_normal_flagged_pct": 43.75,
+  "val_total_flagged_pct": 47.87
+}
