@@ -1,36 +1,49 @@
 {
   "model_file": "saved_models\\busi_segmenter.keras",
-  "model_sha256": "846338bf237df474db90067e645f4e1c52422460e5ce22920ebdfaefa4e374a6",
-  "parameters": 1942577,
+  "model_sha256": "5ca28c8d2dd74cbf611a4137ecfa14011f96c2d180d29a8039813214b7e21481",
+  "backbone": "MobileNetV2",
+  "pretrained": true,
+  "tta": true,
+  "min_blob_pixels": 120,
+  "parameters": 7230881,
   "images": {
-    "train": 530,
+    "busi_train": 530,
+    "busbra_extra": 1874,
     "validation": 94,
     "test": 156
   },
-  "epochs_run": 39,
-  "best_epoch": 29,
-  "best_val_seg_score": 0.6832533936495144,
-  "best_val_lesion_dice": 0.7275826554292996,
-  "training_minutes": 38.7,
+  "epochs_run": {
+    "head": 12,
+    "fine_tune": 13
+  },
+  "best_epoch": 19,
+  "best_val_seg_score": 0.6981703566601624,
+  "best_val_lesion_dice": 0.7435753630688537,
+  "training_minutes": 43.2,
   "threshold": 0.5,
   "test": {
     "lesion_images": 130,
-    "lesion_dice": 0.7131593890512158,
-    "lesion_iou": 0.6207083049739791,
-    "lesion_dice_median": 0.8509787641800284,
-    "lesion_missed_pct": 10.0,
+    "lesion_dice": 0.7702025198837794,
+    "lesion_iou": 0.6794388663206051,
+    "lesion_dice_median": 0.8851914322231582,
+    "lesion_missed_pct": 6.153846153846154,
     "normal_images": 26,
-    "normal_left_empty_pct": 50.0,
-    "normal_mean_false_area_pct": 0.839174747467041,
-    "benign_dice": 0.7237266546614683,
-    "benign_iou": 0.6458190104111268,
-    "malignant_dice": 0.691018451582115,
-    "malignant_iou": 0.5680953983437647
+    "normal_left_empty_pct": 80.76923076923077,
+    "normal_mean_false_area_pct": 2.548041820526123,
+    "benign_dice": 0.8038116354328465,
+    "benign_iou": 0.7254098131924364,
+    "malignant_dice": 0.6997834206381152,
+    "malignant_iou": 0.5831187871605776
   },
   "settings": {
-    "epochs": 40,
-    "batch_size": 8,
+    "epochs_head": 12,
+    "epochs_finetune": 15,
+    "batch_size": 16,
     "base_filters": 16,
-    "lr": 0.001
+    "lr_head": 0.001,
+    "lr_finetune": 0.0001,
+    "extra_per_epoch": 600,
+    "no_pretrained": false,
+    "no_extra_data": false
   }
 }
