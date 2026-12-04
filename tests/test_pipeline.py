@@ -478,7 +478,7 @@ def test_analytical_gradcam_matches_tensorflow_gradient_tape():
     np.testing.assert_allclose(cam_np, cam_tf, atol=1e-4)
 
 
-def test_fastapi_health_predict_auth_and_errors(monkeypatch=None):
+def test_fastapi_health_predict_auth_and_errors():
     import io
     from fastapi.testclient import TestClient
     import api.server as srv
