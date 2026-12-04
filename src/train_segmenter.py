@@ -25,11 +25,10 @@ matplotlib.use("Agg")  # save figures to files, never open a window
 import matplotlib.pyplot as plt
 import numpy as np
 import tensorflow as tf
-from sklearn.model_selection import train_test_split
 
-from src.data_loader import CLASSES, IMG_SIZE, load_busi_dataset
+from src.data_loader import CLASSES, IMG_SIZE, SEED, load_busi_splits
+from src.model_io import load_keras_model, record_model_checksum
 
-SEED = 42
 MODEL_PATH = os.path.join("saved_models", "busi_segmenter.keras")
 OUT_DIR = os.path.join("outputs", "segmentation")
 THRESHOLD = 0.5  # a pixel counts as lesion when the model's probability is above this
@@ -61,26 +60,56 @@ def iou_coef(y_true, y_pred, smooth=1.0):
     return iou
 
 
-def bce_dice_loss(y_true, y_pred):
-    """BCE judges every pixel on its own; Dice judges the overlap of the whole shape.
+def per_image_dice_loss(y_true, y_pred, smooth=1.0):
+    """Per-sample soft Dice loss averaged across the batch (less dominated by large lesions)."""
+    y_true = tf.cast(y_true, tf.float32)
+    y_pred = tf.cast(y_pred, tf.float32)
+    intersection = tf.reduce_sum(y_true * y_pred, axis=(1, 2, 3))
+    total = tf.reduce_sum(y_true, axis=(1, 2, 3)) + tf.reduce_sum(y_pred, axis=(1, 2, 3))
+    dice_per_image = (2.0 * intersection + smooth) / (total + smooth)
+    return 1.0 - tf.reduce_mean(dice_per_image)
 
-    The lesion is usually a small part of the image, so BCE alone can score well by
-    predicting "background" everywhere. Adding Dice punishes missing the lesion.
-    """
+
+def bce_dice_loss(y_true, y_pred, smooth=1.0):
+    """BCE + hybrid batch/lesion Dice + direct false-positive penalty on empty (normal) masks."""
+    y_true = tf.cast(y_true, tf.float32)
+    y_pred = tf.cast(y_pred, tf.float32)
     bce = tf.reduce_mean(tf.keras.losses.binary_crossentropy(y_true, y_pred))
-    return bce + (1.0 - dice_coef(y_true, y_pred))
+
+    # Batch-level Dice penalizes false positives on empty masks via the shared denominator
+    batch_dice_loss = 1.0 - dice_coef(y_true, y_pred, smooth=smooth)
+
+    # Per-image Dice on lesion images prevents large lesions from drowning out small ones
+    y_sum = tf.reduce_sum(y_true, axis=(1, 2, 3))
+    has_lesion = tf.cast(y_sum > 0.5, tf.float32)
+    inter = tf.reduce_sum(y_true * y_pred, axis=(1, 2, 3))
+    total = y_sum + tf.reduce_sum(y_pred, axis=(1, 2, 3))
+    lesion_dice = (2.0 * inter + smooth) / (total + smooth)
+    lesion_dice_loss = tf.reduce_sum((1.0 - lesion_dice) * has_lesion) / tf.maximum(
+        tf.reduce_sum(has_lesion), 1.0
+    )
+
+    # Direct linear FP penalty on normal (empty-mask) images
+    is_empty = 1.0 - has_lesion
+    mean_pred_per_img = tf.reduce_mean(y_pred, axis=(1, 2, 3))
+    empty_fp_loss = tf.reduce_sum(mean_pred_per_img * is_empty) / tf.maximum(
+        tf.reduce_sum(is_empty), 1.0
+    )
+
+    return bce + 0.5 * batch_dice_loss + 0.5 * lesion_dice_loss + 2.0 * empty_fp_loss
 
 
 # ---------------------------------------------------------------------------
 # 2. The U-Net
 # ---------------------------------------------------------------------------
 def conv_block(x, filters):
-    """Two 3x3 convolutions, each followed by BatchNorm and ReLU."""
+    """Two 3x3 convolutions, each followed by GroupNorm (stable at small batch sizes) and ReLU."""
+    groups = min(8, filters)
     for _ in range(2):
         x = tf.keras.layers.Conv2D(
             filters, 3, padding="same", use_bias=False, kernel_initializer="he_normal"
         )(x)
-        x = tf.keras.layers.BatchNormalization()(x)
+        x = tf.keras.layers.GroupNormalization(groups=groups)(x)
         x = tf.keras.layers.Activation("relu")(x)
     return x
 
@@ -136,15 +165,41 @@ geometric_augment = tf.keras.Sequential(
 )
 
 
+def random_artifact_occlusion(image):
+    """Randomly paint 1-2 small bright scanner-text/caliper rectangles on the image only."""
+    shape = tf.shape(image)
+    h, w = shape[0], shape[1]
+    ys = tf.range(h)[:, None]
+    xs = tf.range(w)[None, :]
+
+    def add_box(img):
+        bh = tf.random.uniform([], 6, 18, dtype=tf.int32)
+        bw = tf.random.uniform([], 16, 56, dtype=tf.int32)
+        y0 = tf.random.uniform([], 0, tf.maximum(1, h - bh), dtype=tf.int32)
+        x0 = tf.random.uniform([], 0, tf.maximum(1, w - bw), dtype=tf.int32)
+        box = (ys >= y0) & (ys < y0 + bh) & (xs >= x0) & (xs < x0 + bw)
+        box = box[:, :, None]
+        fill_val = tf.random.uniform([], 0.80, 1.0)
+        return tf.where(box, fill_val, img)
+
+    image = tf.cond(tf.random.uniform([]) < 0.5, lambda: add_box(image), lambda: image)
+    image = tf.cond(tf.random.uniform([]) < 0.25, lambda: add_box(image), lambda: image)
+    return image
+
+
 def augment(image, mask):
     stacked = tf.concat([image, mask], axis=-1)
     stacked = geometric_augment(stacked, training=True)
     image, mask = stacked[..., :3], stacked[..., 3:]
     mask = tf.cast(mask > 0.5, tf.float32)  # rotation/zoom blur the edges; make it 0/1 again
 
-    # Brightness and contrast change only the image, never the mask
+    # Intensity, gamma, and artifact occlusion change only the image, never the mask
+    image = tf.clip_by_value(image, 0.0, 1.0)
+    gamma = tf.random.uniform([], 0.85, 1.15)
+    image = tf.pow(tf.maximum(image, 1e-6), gamma)
     image = tf.image.random_brightness(image, 0.1)
     image = tf.image.random_contrast(image, 0.8, 1.2)
+    image = random_artifact_occlusion(image)
     return tf.clip_by_value(image, 0.0, 1.0), mask
 
 
@@ -243,6 +298,78 @@ def plot_examples(indices, X, M, preds, y, dice, title, path):
 # ---------------------------------------------------------------------------
 # 6. Main
 # ---------------------------------------------------------------------------
+class WarmupLearningRate(tf.keras.callbacks.Callback):
+    """Linearly ramp learning rate from 10% to 100% over warmup_epochs."""
+
+    def __init__(self, target_lr, warmup_epochs=3):
+        super().__init__()
+        self.target_lr = float(target_lr)
+        self.warmup_epochs = max(1, int(warmup_epochs))
+
+    def on_epoch_begin(self, epoch, logs=None):
+        if epoch < self.warmup_epochs:
+            scale = 0.1 + 0.9 * ((epoch + 1) / self.warmup_epochs)
+            lr = self.target_lr * scale
+            opt = self.model.optimizer
+            if hasattr(opt.learning_rate, "assign"):
+                opt.learning_rate.assign(lr)
+            else:
+                opt.learning_rate = lr
+
+
+class LesionValDiceCheckpoint(tf.keras.callbacks.Callback):
+    """Checkpoint best model balancing lesion Dice and normal-image false-positive rate."""
+
+    def __init__(self, X_val, M_val, y_val, model_path, threshold=THRESHOLD):
+        super().__init__()
+        self.X_val = X_val
+        self.M_val = M_val
+        self.y_val = y_val
+        self.model_path = model_path
+        self.threshold = threshold
+        self.best = -1e9
+
+    def on_epoch_end(self, epoch, logs=None):
+        logs = logs or {}
+        probs = self.model.predict(self.X_val, batch_size=8, verbose=0)
+        preds = (probs > self.threshold).astype(np.float32)
+        normal_idx = CLASSES.index("normal")
+        lesion_scores = []
+        normal_empty = []
+        normal_clean = []
+        normal_fp_area = []
+        for i in range(len(self.X_val)):
+            if self.y_val[i] == normal_idx:
+                area = float(preds[i].mean())
+                normal_empty.append(float(preds[i].sum() == 0))
+                normal_clean.append(float(area < 0.005))
+                normal_fp_area.append(area)
+            else:
+                d, _ = per_image_scores(self.M_val[i], preds[i])
+                lesion_scores.append(d)
+
+        val_lesion_dice = float(np.mean(lesion_scores)) if lesion_scores else 0.0
+        val_normal_empty = float(np.mean(normal_empty) * 100.0) if normal_empty else 100.0
+        val_normal_clean = float(np.mean(normal_clean)) if normal_clean else 1.0
+        val_normal_fp_area = float(np.mean(normal_fp_area)) if normal_fp_area else 0.0
+        val_seg_score = val_lesion_dice - 0.15 * (1.0 - val_normal_clean) - 1.0 * val_normal_fp_area
+
+        logs["val_lesion_dice"] = val_lesion_dice
+        logs["val_normal_empty_pct"] = val_normal_empty
+        logs["val_normal_clean_pct"] = val_normal_clean * 100.0
+        logs["val_normal_fp_area_pct"] = val_normal_fp_area * 100.0
+        logs["val_seg_score"] = val_seg_score
+
+        if val_seg_score > self.best:
+            self.best = val_seg_score
+            self.model.save(self.model_path)
+            print(
+                f"\nEpoch {epoch + 1}: val_seg_score={val_seg_score:.4f} "
+                f"(lesion_dice={val_lesion_dice:.4f}, normal_clean={val_normal_clean * 100:.1f}%, "
+                f"normal_empty={val_normal_empty:.1f}%); saving {self.model_path}"
+            )
+
+
 def main():
     parser = argparse.ArgumentParser(description="Train the BUSI lesion segmenter (U-Net).")
     parser.add_argument("--epochs", type=int, default=40, help="maximum epochs (early stopping may end sooner)")
@@ -257,11 +384,10 @@ def main():
     print("GPU:", tf.config.list_physical_devices("GPU") or "none, training on CPU")
 
     # --- data ---
-    X_rest, X_test, M_rest, M_test, y_rest, y_test = load_busi_dataset()
-    X_train, X_val, M_train, M_val, y_train, y_val = train_test_split(
-        X_rest, M_rest, y_rest, test_size=0.15, random_state=SEED, stratify=y_rest
-    )
-    del X_rest, M_rest  # free memory
+    splits = load_busi_splits()
+    X_train, M_train, y_train = splits["train"]
+    X_val, M_val, y_val = splits["val"]
+    X_test, M_test, y_test = splits["test"]
     print(f"train {len(X_train)} | validation {len(X_val)} | test {len(X_test)} images")
 
     train_ds = make_dataset(X_train, M_train, args.batch_size, training=True)
@@ -277,13 +403,12 @@ def main():
     print(f"U-Net parameters: {model.count_params():,}")
 
     callbacks = [
-        # Keep only the epoch with the best validation Dice
-        tf.keras.callbacks.ModelCheckpoint(
-            MODEL_PATH, monitor="val_dice_coef", mode="max", save_best_only=True, verbose=1
-        ),
-        # Stop when validation Dice has not improved for 10 epochs
+        WarmupLearningRate(args.lr, warmup_epochs=3),
+        # Keep only the epoch with the best composite lesion-Dice + normal-specificity score
+        LesionValDiceCheckpoint(X_val, M_val, y_val, MODEL_PATH, threshold=THRESHOLD),
+        # Stop when composite score has not improved for 10 epochs
         tf.keras.callbacks.EarlyStopping(
-            monitor="val_dice_coef", mode="max", patience=10, restore_best_weights=True
+            monitor="val_seg_score", mode="max", patience=10, restore_best_weights=True
         ),
         # Halve the learning rate when validation loss stalls for 4 epochs
         tf.keras.callbacks.ReduceLROnPlateau(
@@ -303,17 +428,22 @@ def main():
     minutes = (time.time() - start) / 60
 
     # --- test: load the saved file exactly as the web app will ---
-    best = tf.keras.models.load_model(MODEL_PATH, compile=False)
+    model_sha256 = record_model_checksum(MODEL_PATH)
+    best = load_keras_model(MODEL_PATH)
     metrics, preds, dice = evaluate_on_test(best, X_test, M_test, y_test)
 
-    val_dice = history.history["val_dice_coef"]
+    val_scores = history.history.get("val_seg_score") or history.history["val_dice_coef"]
+    val_dice = history.history.get("val_lesion_dice") or history.history["val_dice_coef"]
+    best_idx = int(np.argmax(val_scores))
     summary = {
         "model_file": MODEL_PATH,
+        "model_sha256": model_sha256,
         "parameters": int(best.count_params()),
         "images": {"train": len(X_train), "validation": len(X_val), "test": len(X_test)},
         "epochs_run": len(val_dice),
-        "best_epoch": int(np.argmax(val_dice)) + 1,
-        "best_val_dice": float(np.max(val_dice)),
+        "best_epoch": best_idx + 1,
+        "best_val_seg_score": float(val_scores[best_idx]),
+        "best_val_lesion_dice": float(val_dice[best_idx]),
         "training_minutes": round(minutes, 1),
         "threshold": THRESHOLD,
         "test": metrics,

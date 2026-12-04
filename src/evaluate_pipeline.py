@@ -17,28 +17,68 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-import tensorflow as tf
 
-from src.data_loader import CLASSES, load_busi_dataset
-from src.predictor import CLASSIFIER_PATH, MASK_THRESHOLD, SEGMENTER_PATH, disagreement_note, overlay
+from src.calibration import apply_temperature, default_calibration_path, load_calibration
+from src.data_loader import CLASSES, load_busi_splits
+from src.model_io import load_keras_model
+from src.predictor import (
+    BENIGN_MALIGNANT_REVIEW_THRESHOLD,
+    CLASSIFIER_PATH,
+    MASK_THRESHOLD,
+    MIN_CONFIDENCE,
+    MIN_LESION_AREA,
+    MIN_PEAK_MASK_PROB,
+    SEGMENTER_PATH,
+    disagreement_note,
+    overlay,
+)
 
 OUT_DIR = os.path.join("outputs", "pipeline")
 
 
-def main():
-    os.makedirs(OUT_DIR, exist_ok=True)
-    _, X_test, _, M_test, _, y_test = load_busi_dataset()  # the same 156 test images as both trainings
+def evaluate_system(
+    X_test,
+    M_test,
+    y_test,
+    classifier,
+    segmenter,
+    out_dir=OUT_DIR,
+    temperature=1.0,
+    review_thresholds=None,
+):
+    """Run whole-system evaluation, write metrics.json & missed_cases.png, and return metrics."""
+    os.makedirs(out_dir, exist_ok=True)
+    raw_probs = classifier.predict(X_test, batch_size=16, verbose=0)
+    probs = apply_temperature(raw_probs, temperature=temperature)
+    mask_probs = segmenter.predict(X_test, batch_size=8, verbose=0)[..., 0]
+    masks = mask_probs > MASK_THRESHOLD
 
-    classifier = tf.keras.models.load_model(CLASSIFIER_PATH, compile=False)
-    segmenter = tf.keras.models.load_model(SEGMENTER_PATH, compile=False)
-    probs = classifier.predict(X_test, batch_size=16, verbose=0)
-    masks = segmenter.predict(X_test, batch_size=8, verbose=0)[..., 0] > MASK_THRESHOLD
+    thresholds = review_thresholds or {}
+    min_conf = float(thresholds.get("min_confidence", MIN_CONFIDENCE))
+    min_area = float(thresholds.get("min_lesion_area", MIN_LESION_AREA))
+    min_peak = float(thresholds.get("min_peak_mask_prob", MIN_PEAK_MASK_PROB))
+    bm_thresh = float(
+        thresholds.get("benign_malignant_review_threshold", BENIGN_MALIGNANT_REVIEW_THRESHOLD)
+    )
 
     pred = probs.argmax(axis=1)
     lesion_area = masks.reshape(len(masks), -1).mean(axis=1)
+    peak_mask_prob = mask_probs.reshape(len(mask_probs), -1).max(axis=1)
     confidence = probs.max(axis=1)
     flagged = np.array([
-        disagreement_note(CLASSES[p], a, c) is not None for p, a, c in zip(pred, lesion_area, confidence)
+        disagreement_note(
+            CLASSES[p],
+            a,
+            c,
+            probabilities={cls: float(prob) for cls, prob in zip(CLASSES, row)},
+            peak_mask_prob=float(pk),
+            min_confidence=min_conf,
+            min_lesion_area=min_area,
+            min_peak_mask_prob=min_peak,
+            benign_malignant_review_threshold=bm_thresh,
+        )
+        is not None
+        for p, a, c, pk, row in zip(pred, lesion_area, confidence, peak_mask_prob, probs)
     ])
     # Wrong answers the system gave WITHOUT asking for review: the dangerous ones
     wrong_unflagged = (pred != y_test) & ~flagged
@@ -72,7 +112,7 @@ def main():
             ((y_test == malignant) & (pred == benign) & ~flagged).sum()
         ),
     }
-    with open(os.path.join(OUT_DIR, "metrics.json"), "w") as f:
+    with open(os.path.join(out_dir, "metrics.json"), "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2)
 
     # Picture every lesion the classifier called normal: was it rescued or missed?
@@ -89,10 +129,30 @@ def main():
             for ax in axes[row]:
                 ax.axis("off")
         fig.tight_layout()
-        fig.savefig(os.path.join(OUT_DIR, "missed_cases.png"), dpi=100)
+        fig.savefig(os.path.join(out_dir, "missed_cases.png"), dpi=100)
         plt.close(fig)
 
-    m = metrics
+    return metrics
+
+
+def main():
+    classifier = load_keras_model(CLASSIFIER_PATH)
+    segmenter = load_keras_model(SEGMENTER_PATH)
+    cal = load_calibration(default_calibration_path(CLASSIFIER_PATH))
+
+    splits = load_busi_splits()
+    X_test, M_test, y_test = splits["test"]  # the same 156 test images as both trainings
+
+    m = evaluate_system(
+        X_test,
+        M_test,
+        y_test,
+        classifier,
+        segmenter,
+        out_dir=OUT_DIR,
+        temperature=cal.get("temperature", 1.0),
+        review_thresholds=cal,
+    )
     print("\n=== WHOLE SYSTEM ON THE TEST SET ===")
     print(f"Classifier alone: {m['malignant_called_normal']} malignant called normal")
     print(f"  of which the segmenter flagged for review: {m['malignant_called_normal_but_flagged']}")

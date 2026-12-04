@@ -29,15 +29,20 @@ import matplotlib.pyplot as plt
 import numpy as np
 import tensorflow as tf
 from sklearn.metrics import ConfusionMatrixDisplay, classification_report, confusion_matrix
-from sklearn.model_selection import train_test_split
 from sklearn.utils.class_weight import compute_class_weight
 
-from src.data_loader import CLASSES, IMG_SIZE, load_busi_dataset
+from src.calibration import (
+    apply_temperature,
+    default_calibration_path,
+    fit_temperature,
+    save_calibration,
+)
+from src.data_loader import CLASSES, IMG_SIZE, SEED, load_busi_splits
+from src.model_io import load_keras_model, record_model_checksum
 
-SEED = 42
 MODEL_PATH = os.path.join("saved_models", "busi_classifier.keras")
 OUT_DIR = os.path.join("outputs", "classification")
-FINE_TUNE_FROM = 100  # MobileNetV2 has ~154 layers; layers from here up get unfrozen in phase 2
+FINE_TUNE_FROM_LAYER = "block_13_expand"  # clean MobileNetV2 inverted-residual block boundary
 
 
 def build_classifier(pretrained=True):
@@ -67,6 +72,20 @@ def build_classifier(pretrained=True):
     return tf.keras.Model(inputs, outputs, name="mobilenetv2_busi"), base
 
 
+def unfreeze_from_block(base, layer_name=FINE_TUNE_FROM_LAYER):
+    """Unfreeze MobileNetV2 from a clean block start while keeping all BatchNorm layers frozen."""
+    names = [layer.name for layer in base.layers]
+    if layer_name not in names:
+        raise ValueError(f"Layer {layer_name!r} not found in backbone.")
+    start_idx = names.index(layer_name)
+
+    base.trainable = True
+    for idx, layer in enumerate(base.layers):
+        if idx < start_idx or isinstance(layer, tf.keras.layers.BatchNormalization):
+            layer.trainable = False
+    return start_idx
+
+
 def compile_model(model, learning_rate):
     model.compile(
         optimizer=tf.keras.optimizers.Adam(learning_rate),
@@ -78,8 +97,9 @@ def compile_model(model, learning_rate):
 # ---------------------------------------------------------------------------
 # Evaluation and figures
 # ---------------------------------------------------------------------------
-def evaluate_on_test(model, X_test, y_test):
-    probs = model.predict(X_test, batch_size=16, verbose=0)
+def evaluate_on_test(model, X_test, y_test, temperature=1.0):
+    raw_probs = model.predict(X_test, batch_size=16, verbose=0)
+    probs = apply_temperature(raw_probs, temperature=temperature)
     preds = probs.argmax(axis=1)
     report = classification_report(
         y_test, preds, labels=range(len(CLASSES)), target_names=CLASSES,
@@ -145,11 +165,10 @@ def main():
     print("GPU:", tf.config.list_physical_devices("GPU") or "none, training on CPU")
 
     # --- data (same split as the segmenter) ---
-    X_rest, X_test, _, _, y_rest, y_test = load_busi_dataset()
-    X_train, X_val, y_train, y_val = train_test_split(
-        X_rest, y_rest, test_size=0.15, random_state=SEED, stratify=y_rest
-    )
-    del X_rest
+    splits = load_busi_splits()
+    X_train, _, y_train = splits["train"]
+    X_val, _, y_val = splits["val"]
+    X_test, _, y_test = splits["test"]
     print(f"train {len(X_train)} | validation {len(X_val)} | test {len(X_test)} images")
 
     # Benign has ~2x more images than malignant or normal; weights stop the model favouring it
@@ -179,22 +198,32 @@ def main():
     print("\n=== Phase 1: head only (MobileNetV2 frozen) ===")
     hist_head = model.fit(**fit_args, epochs=args.epochs_head, callbacks=[checkpoint, early_stop()])
 
-    # --- phase 2: unfreeze the top of MobileNetV2, learn slowly ---
-    base.trainable = True
-    for layer in base.layers[:FINE_TUNE_FROM]:
-        layer.trainable = False
+    # --- phase 2: unfreeze the top blocks of MobileNetV2, learn slowly ---
+    start_idx = unfreeze_from_block(base, FINE_TUNE_FROM_LAYER)
     compile_model(model, 1e-5)  # must recompile after changing what is trainable
-    print(f"\n=== Phase 2: fine-tuning MobileNetV2 layers {FINE_TUNE_FROM}+ ===")
-    hist_ft = model.fit(**fit_args, epochs=args.epochs_finetune, callbacks=[checkpoint, early_stop()])
+    ft_lr_scheduler = tf.keras.callbacks.ReduceLROnPlateau(
+        monitor="val_loss", factor=0.5, patience=2, min_lr=1e-7, verbose=1
+    )
+    print(f"\n=== Phase 2: fine-tuning MobileNetV2 from {FINE_TUNE_FROM_LAYER} (layer {start_idx}+) ===")
+    hist_ft = model.fit(
+        **fit_args, epochs=args.epochs_finetune, callbacks=[checkpoint, early_stop(), ft_lr_scheduler]
+    )
     minutes = (time.time() - start) / 60
 
-    # --- test: load the saved file exactly as the web app will ---
-    best = tf.keras.models.load_model(MODEL_PATH, compile=False)
-    metrics, cm = evaluate_on_test(best, X_test, y_test)
+    # --- calibrate on validation only, then evaluate on held-out test set ---
+    model_sha256 = record_model_checksum(MODEL_PATH)
+    best = load_keras_model(MODEL_PATH)
+    val_probs = best.predict(X_val, batch_size=16, verbose=0)
+    cal = fit_temperature(val_probs, y_val)
+    save_calibration(cal, default_calibration_path(MODEL_PATH))
+
+    metrics, cm = evaluate_on_test(best, X_test, y_test, temperature=cal["temperature"])
 
     summary = {
         "model_file": MODEL_PATH,
+        "model_sha256": model_sha256,
         "pretrained": not args.no_pretrained,
+        "calibration": cal,
         "images": {"train": len(X_train), "validation": len(X_val), "test": len(X_test)},
         "epochs_run": {"head": len(hist_head.history["loss"]), "fine_tune": len(hist_ft.history["loss"])},
         "training_minutes": round(minutes, 1),
