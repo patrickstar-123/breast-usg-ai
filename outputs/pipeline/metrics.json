@@ -1,0 +1,13 @@
+{
+  "test_images": 156,
+  "classifier_accuracy": 0.7564102564102564,
+  "malignant_called_normal": 3,
+  "malignant_called_normal_but_flagged": 2,
+  "lesions_called_normal": 12,
+  "lesions_called_normal_but_flagged": 8,
+  "lesions_missed_by_whole_system": 4,
+  "malignant_missed_by_whole_system": 1,
+  "normal_images_flagged": 4,
+  "normal_images": 27,
+  "all_images_flagged_for_review": 17
+}

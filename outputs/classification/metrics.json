@@ -1,0 +1,62 @@
+{
+  "model_file": "saved_models\\busi_classifier.keras",
+  "pretrained": true,
+  "images": {
+    "train": 530,
+    "validation": 94,
+    "test": 156
+  },
+  "epochs_run": {
+    "head": 10,
+    "fine_tune": 6
+  },
+  "training_minutes": 3.1,
+  "test": {
+    "accuracy": 0.7564102564102564,
+    "macro_f1": 0.7591136591136592,
+    "per_class": {
+      "normal": {
+        "precision": 0.6842105263157895,
+        "recall": 0.9629629629629629,
+        "f1-score": 0.8,
+        "support": 27.0
+      },
+      "benign": {
+        "precision": 0.9344262295081968,
+        "recall": 0.6551724137931034,
+        "f1-score": 0.7702702702702703,
+        "support": 87.0
+      },
+      "malignant": {
+        "precision": 0.6140350877192983,
+        "recall": 0.8333333333333334,
+        "f1-score": 0.7070707070707071,
+        "support": 42.0
+      }
+    },
+    "malignant_called_normal": 3,
+    "confusion_matrix": [
+      [
+        26,
+        0,
+        1
+      ],
+      [
+        9,
+        57,
+        21
+      ],
+      [
+        3,
+        4,
+        35
+      ]
+    ]
+  },
+  "settings": {
+    "epochs_head": 10,
+    "epochs_finetune": 10,
+    "batch_size": 16,
+    "no_pretrained": false
+  }
+}

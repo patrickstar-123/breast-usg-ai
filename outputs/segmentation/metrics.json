@@ -1,0 +1,34 @@
+{
+  "model_file": "saved_models\\busi_segmenter.keras",
+  "parameters": 1945521,
+  "images": {
+    "train": 530,
+    "validation": 94,
+    "test": 156
+  },
+  "epochs_run": 40,
+  "best_epoch": 30,
+  "best_val_dice": 0.6752095818519592,
+  "training_minutes": 40.8,
+  "threshold": 0.5,
+  "test": {
+    "lesion_images": 129,
+    "lesion_dice": 0.6977158194842844,
+    "lesion_iou": 0.6018684508170173,
+    "lesion_dice_median": 0.825531914893617,
+    "lesion_missed_pct": 10.077519379844961,
+    "normal_images": 27,
+    "normal_left_empty_pct": 74.07407407407408,
+    "normal_mean_false_area_pct": 0.4157172441482544,
+    "benign_dice": 0.7205294603816936,
+    "benign_iou": 0.6325085966328897,
+    "malignant_dice": 0.6504589919110795,
+    "malignant_iou": 0.5383995773412815
+  },
+  "settings": {
+    "epochs": 40,
+    "batch_size": 8,
+    "base_filters": 16,
+    "lr": 0.001
+  }
+}
