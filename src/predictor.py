@@ -16,6 +16,7 @@ CLASSIFIER_PATH = os.path.join("saved_models", "busi_classifier.keras")
 SEGMENTER_PATH = os.path.join("saved_models", "busi_segmenter.keras")
 MASK_THRESHOLD = 0.5      # a pixel counts as lesion when the segmenter is >50% sure
 MIN_LESION_AREA = 0.005   # below 0.5% of the image we treat the mask as "nothing found"
+MIN_CONFIDENCE = 0.60     # fixed in advance (not tuned on the test set): below this, ask a human
 
 
 def preprocess(image):
@@ -54,9 +55,16 @@ def overlay(image, mask, color=(230, 57, 70), alpha=0.35):
     return out
 
 
-def disagreement_note(label, lesion_area):
-    """The two models were trained separately. When they disagree, say so honestly
-    instead of hiding it: that case needs a human to look. Returns None when they agree."""
+def disagreement_note(label, lesion_area, confidence=1.0):
+    """When the system is unsure, say so honestly instead of hiding it: that case needs a human.
+
+    Two reasons to ask for review:
+      1. The classifier itself is unsure (top probability below MIN_CONFIDENCE).
+      2. The two models, trained separately, disagree about whether there is a lesion.
+    Returns None when neither applies.
+    """
+    if confidence < MIN_CONFIDENCE:
+        return f"Low confidence ({confidence:.0%}): the classifier is unsure. Needs review."
     found_lesion = lesion_area >= MIN_LESION_AREA
     if label == "normal" and found_lesion:
         return "Models disagree: classified as normal, but the segmenter marked a region. Needs review."
@@ -88,7 +96,7 @@ class BusiPredictor:
         lesion_area = float(mask.mean())
 
         label = CLASSES[int(probs.argmax())]
-        note = disagreement_note(label, lesion_area)
+        note = disagreement_note(label, lesion_area, float(probs.max()))
 
         # Resize the mask back to the uploaded image's own size for display
         mask_full = cv2.resize(mask.astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST)

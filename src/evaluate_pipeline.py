@@ -36,7 +36,12 @@ def main():
 
     pred = probs.argmax(axis=1)
     lesion_area = masks.reshape(len(masks), -1).mean(axis=1)
-    flagged = np.array([disagreement_note(CLASSES[p], a) is not None for p, a in zip(pred, lesion_area)])
+    confidence = probs.max(axis=1)
+    flagged = np.array([
+        disagreement_note(CLASSES[p], a, c) is not None for p, a, c in zip(pred, lesion_area, confidence)
+    ])
+    # Wrong answers the system gave WITHOUT asking for review: the dangerous ones
+    wrong_unflagged = (pred != y_test) & ~flagged
 
     normal, benign, malignant = (CLASSES.index(c) for c in ("normal", "benign", "malignant"))
     is_lesion = y_test != normal
@@ -60,6 +65,12 @@ def main():
         "normal_images_flagged": int((flagged & (y_test == normal)).sum()),
         "normal_images": int((y_test == normal).sum()),
         "all_images_flagged_for_review": int(flagged.sum()),
+        # Of the classifier's wrong answers, how many were confidently wrong (no review asked)?
+        "classifier_wrong": int((pred != y_test).sum()),
+        "classifier_wrong_without_review": int(wrong_unflagged.sum()),
+        "malignant_called_benign_without_review": int(
+            ((y_test == malignant) & (pred == benign) & ~flagged).sum()
+        ),
     }
     with open(os.path.join(OUT_DIR, "metrics.json"), "w") as f:
         json.dump(metrics, f, indent=2)
@@ -89,6 +100,9 @@ def main():
           f"{m['lesions_called_normal_but_flagged']} | missed by the whole system: {m['lesions_missed_by_whole_system']}")
     print(f"Cost: {m['normal_images_flagged']} of {m['normal_images']} normal images flagged for review; "
           f"{m['all_images_flagged_for_review']} of {m['test_images']} images flagged in total")
+    print(f"Classifier wrong on {m['classifier_wrong']} images; wrong WITHOUT asking for review: "
+          f"{m['classifier_wrong_without_review']} (malignant called benign unflagged: "
+          f"{m['malignant_called_benign_without_review']})")
     print(f"Report files: {OUT_DIR}/")
 
 

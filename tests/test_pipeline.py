@@ -108,6 +108,16 @@ def test_predictor_end_to_end_with_tiny_models(tmp_path):
     assert 0 <= result["lesion_area_pct"] <= 100
 
 
+def test_review_rules():
+    from src.predictor import disagreement_note
+
+    assert disagreement_note("malignant", 0.10, 0.90) is None              # confident + lesion found: agree
+    assert disagreement_note("normal", 0.0, 0.95) is None                  # confident normal, nothing found
+    assert "Low confidence" in disagreement_note("benign", 0.10, 0.45)      # unsure classifier -> review
+    assert "disagree" in disagreement_note("normal", 0.10, 0.90)           # normal but segmenter found a lesion
+    assert "disagree" in disagreement_note("malignant", 0.0, 0.90)         # lesion but segmenter found nothing
+
+
 def test_predictor_explains_missing_model_files(tmp_path):
     with pytest.raises(FileNotFoundError, match="Train it first"):
         BusiPredictor(str(tmp_path / "nope.keras"), str(tmp_path / "nope2.keras"))

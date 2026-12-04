@@ -4,10 +4,13 @@
   "malignant_called_normal": 3,
   "malignant_called_normal_but_flagged": 2,
   "lesions_called_normal": 12,
-  "lesions_called_normal_but_flagged": 8,
-  "lesions_missed_by_whole_system": 4,
+  "lesions_called_normal_but_flagged": 9,
+  "lesions_missed_by_whole_system": 3,
   "malignant_missed_by_whole_system": 1,
-  "normal_images_flagged": 4,
+  "normal_images_flagged": 7,
   "normal_images": 27,
-  "all_images_flagged_for_review": 17
+  "all_images_flagged_for_review": 42,
+  "classifier_wrong": 38,
+  "classifier_wrong_without_review": 16,
+  "malignant_called_benign_without_review": 3
 }
