@@ -83,8 +83,8 @@ with st.sidebar:
     st.header("How it works")
     st.write(
         "Two models look at the same image:\n"
-        "1. **MobileNetV2 classifier**: normal, benign or malignant\n"
-        "2. **U-Net segmenter**: which pixels belong to the lesion"
+        "1. **MobileNetV2-U-Net segmenter**: which pixels belong to the lesion\n"
+        "2. **Mask-guided EfficientNetV2B0 classifier**: normal, benign or malignant"
     )
     cls = load_metrics(os.path.join("outputs", "classification", "metrics.json"))
     seg = load_metrics(os.path.join("outputs", "segmentation", "metrics.json"))

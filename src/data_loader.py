@@ -1,11 +1,13 @@
+import csv
 import glob
 import os
 import cv2
 import numpy as np
 from sklearn.model_selection import train_test_split
 
-IMG_SIZE = 256
-CLASSES = ["normal", "benign", "malignant"]
+from src.download_busbra import DEFAULT_OUT_DIR as DEFAULT_BUSBRA_DIR, find_busbra_root
+from src.image_utils import CLASSES, IMG_SIZE, preprocess
+
 SEED = 42
 DEFAULT_SPLITS_DIR = "splits"
 SPLIT_NAMES = ("train", "val", "test")
@@ -66,8 +68,7 @@ def _load_entries(entries):
         if img is None:
             raise ValueError(f"Gagal membaca file gambar: {img_path}")
         img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        img = cv2.resize(img, (IMG_SIZE, IMG_SIZE))
-        img = img.astype(np.float32) / 255.0
+        img = preprocess(img)
 
         combined_mask = load_combined_mask(img_path, target_hw=(IMG_SIZE, IMG_SIZE))
 
@@ -263,6 +264,106 @@ def load_busi_dataset(dataset_dir="dataset", test_size=0.2, random_state=SEED):
     X, Y_mask, Y_class = _load_entries(entries)
     return train_test_split(
         X, Y_mask, Y_class, test_size=test_size, random_state=random_state, stratify=Y_class
+    )
+
+
+def compute_split_dhashes(
+    dataset_dir="dataset", splits_dir=DEFAULT_SPLITS_DIR, split_names=("val", "test")
+):
+    """Compute 64-bit dHashes for BUSI validation/test manifests to guard against leakage."""
+    manifest_paths = [os.path.join(splits_dir, f"{name}.txt") for name in SPLIT_NAMES]
+    if not os.path.isdir(dataset_dir) or not all(os.path.exists(p) for p in manifest_paths):
+        return set()
+
+    split_entries = _read_split_manifests(dataset_dir, splits_dir)
+    hashes = set()
+    for name in split_names:
+        for _, img_path, _ in split_entries.get(name, ()):
+            gray = cv2.imread(img_path, cv2.IMREAD_GRAYSCALE)
+            if gray is not None:
+                h = compute_dhash(gray)
+                if h is not None:
+                    hashes.add(h)
+    return hashes
+
+
+def _resolve_busbra_mask_path(masks_dir, img_id):
+    candidates = []
+    if img_id.startswith("bus_"):
+        candidates.append(f"mask_{img_id[4:]}.png")
+    candidates.append(f"mask_{img_id}.png")
+    candidates.append(f"{img_id}.png")
+    for fname in candidates:
+        candidate = os.path.join(masks_dir, fname)
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def load_busbra_extra(extra_dir=DEFAULT_BUSBRA_DIR, exclude_hashes=None, max_hamming=8):
+    """Load BUS-BRA images and masks for training only, filtering near-duplicates of exclude_hashes."""
+    root = find_busbra_root(extra_dir)
+    if root is None:
+        return (
+            np.empty((0, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32),
+            np.empty((0, IMG_SIZE, IMG_SIZE, 1), dtype=np.float32),
+            np.empty((0,), dtype=np.int32),
+        )
+
+    csv_path = os.path.join(root, "bus_data.csv")
+    images_dir = os.path.join(root, "Images")
+    masks_dir = os.path.join(root, "Masks")
+    exclude_list = list(exclude_hashes) if exclude_hashes else []
+
+    with open(csv_path, "r", encoding="utf-8", newline="") as f:
+        rows = sorted(csv.DictReader(f), key=lambda r: r["ID"].strip())
+
+    images, masks, labels = [], [], []
+    excluded_dups = 0
+    skipped = 0
+
+    for row in rows:
+        img_id = row["ID"].strip()
+        pathology = row["Pathology"].strip().lower()
+        if pathology not in CLASSES or pathology == "normal":
+            skipped += 1
+            continue
+
+        img_path = os.path.join(images_dir, f"{img_id}.png")
+        mask_path = _resolve_busbra_mask_path(masks_dir, img_id)
+        if not os.path.exists(img_path) or mask_path is None:
+            skipped += 1
+            continue
+
+        img = cv2.imread(img_path, cv2.IMREAD_COLOR)
+        mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+        if img is None or mask is None:
+            raise ValueError(f"Failed to read BUS-BRA sample: {img_path} / {mask_path}")
+
+        if exclude_list:
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            h = compute_dhash(gray)
+            if h is not None and any((h ^ ex).bit_count() <= max_hamming for ex in exclude_list):
+                excluded_dups += 1
+                continue
+
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        proc = preprocess(rgb)
+        m = cv2.resize(mask, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_NEAREST)
+        m_bin = (m > 127).astype(np.float32)
+
+        images.append(proc)
+        masks.append(np.expand_dims(m_bin, axis=-1))
+        labels.append(CLASSES.index(pathology))
+
+    print(
+        f"BUS-BRA loaded: {len(images)} images "
+        f"(excluded_near_dups={excluded_dups}, skipped={skipped})"
+    )
+    return (
+        np.array(images, dtype=np.float32),
+        np.array(masks, dtype=np.float32),
+        np.array(labels, dtype=np.int32),
     )
 
 

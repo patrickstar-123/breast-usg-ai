@@ -12,10 +12,12 @@ from src.image_utils import (
     CLASSES,
     IMG_SIZE,
     MASK_THRESHOLD,
+    MIN_BLOB_PIXELS,
     MIN_CONFIDENCE,
     MIN_LESION_AREA,
     MIN_PEAK_MASK_PROB,
     disagreement_note,
+    filter_small_components,
     preprocess,
 )
 from src.model_io import CHECKSUMS_FILENAME, verify_model_checksum
@@ -52,24 +54,59 @@ def ensure_model_files(models_dir="onnx_models", hf_repo=None, revision="main", 
             os.replace(tmp_dest, dest)
 
 
-def compute_analytical_gradcam(conv_out, class_idx, w1, b1, w2, probs=None):
+def _downsample_mask_to_feature_grid(mask_prob, h_f, w_f):
+    """Pool (H, W) mask_prob to (h_f, w_f) matching AveragePooling2D when divisible."""
+    m = np.asarray(mask_prob, dtype=np.float32)
+    if m.ndim == 4:
+        m = m[0, ..., 0]
+    elif m.ndim == 3:
+        m = m[..., 0] if m.shape[-1] == 1 else m[0]
+    h, w = m.shape
+    if h % h_f == 0 and w % w_f == 0:
+        sh, sw = h // h_f, w // w_f
+        return m.reshape(h_f, sh, w_f, sw).mean(axis=(1, 3)).astype(np.float32)
+    return cv2.resize(m, (w_f, h_f), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+
+def compute_analytical_gradcam(conv_out, class_idx, w1, b1, w2, probs=None, mask_prob=None):
     """Exact pure-NumPy chain-rule Grad-CAM through GAP -> Dense(relu) -> Dense."""
     feat = np.asarray(conv_out, dtype=np.float32)
     if feat.ndim == 4:
         feat = feat[0]
 
-    gap = feat.mean(axis=(0, 1))  # (C,)
-    hidden_pre = gap @ w1 + b1
+    h_f, w_f, c_dim = feat.shape
+    gap_global = feat.mean(axis=(0, 1))
+
+    is_mask_guided = w1.shape[0] == (2 * c_dim + 2)
+    if is_mask_guided:
+        if mask_prob is None:
+            m8 = np.zeros((h_f, w_f), dtype=np.float32)
+        else:
+            m8 = _downsample_mask_to_feature_grid(mask_prob, h_f, w_f)
+        gap_lesion = (feat * m8[:, :, None]).mean(axis=(0, 1))
+        fused = np.concatenate(
+            [gap_global, gap_lesion, np.array([m8.mean(), m8.max()], dtype=np.float32)]
+        )
+    else:
+        fused = gap_global
+
+    hidden_pre = fused @ w1 + b1
     relu_mask = (hidden_pre > 0).astype(np.float32)
 
     if probs is not None:
         p = np.asarray(probs, dtype=np.float32).ravel()
-        # Post-softmax gradient direction proportional to (e_c - p)
         head_grad = w2[:, class_idx] - (w2 @ p)
     else:
         head_grad = w2[:, class_idx]
 
-    weights = w1 @ (head_grad * relu_mask)
+    d_fused = w1 @ (head_grad * relu_mask)
+    if is_mask_guided:
+        d_global = d_fused[:c_dim]
+        d_lesion = d_fused[c_dim : 2 * c_dim]
+        weights = d_global + float(m8.mean()) * d_lesion
+    else:
+        weights = d_fused
+
     cam = np.tensordot(feat, weights, axes=([-1], [0]))
     cam = np.maximum(0.0, cam)
     max_val = float(cam.max())
@@ -109,7 +146,7 @@ class OnnxBusiPredictor:
         self.seg_session = ort.InferenceSession(
             segmenter_path, sess_options=opts, providers=["CPUExecutionProvider"]
         )
-        self.cls_input = self.cls_session.get_inputs()[0].name
+        self.cls_inputs = [inp.name for inp in self.cls_session.get_inputs()]
         self.cls_outputs = [out.name for out in self.cls_session.get_outputs()]
         self.seg_input = self.seg_session.get_inputs()[0].name
 
@@ -117,7 +154,9 @@ class OnnxBusiPredictor:
         cal = load_calibration(cal_path)
         self.temperature = float(cal.get("temperature", 1.0))
         self.is_calibrated = bool(cal.get("calibrated", False))
+        self.min_blob_pixels = int(cal.get("min_blob_pixels", MIN_BLOB_PIXELS))
         self.min_confidence = float(cal.get("min_confidence", MIN_CONFIDENCE))
+        self.min_confidence_by_class = cal.get("min_confidence_by_class")
         self.min_lesion_area = float(cal.get("min_lesion_area", MIN_LESION_AREA))
         self.min_peak_mask_prob = float(cal.get("min_peak_mask_prob", MIN_PEAK_MASK_PROB))
         self.benign_malignant_review_threshold = float(
@@ -133,9 +172,15 @@ class OnnxBusiPredictor:
                 self.gradcam_head = {k: data[k] for k in ("w1", "b1", "w2")}
 
         if warmup:
-            dummy = np.zeros((1, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32)
-            self.cls_session.run(None, {self.cls_input: dummy})
-            self.seg_session.run(None, {self.seg_input: dummy})
+            dummy_img = np.zeros((1, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32)
+            self.seg_session.run(None, {self.seg_input: dummy_img})
+            if len(self.cls_inputs) == 2:
+                dummy_mask = np.zeros((1, IMG_SIZE, IMG_SIZE, 1), dtype=np.float32)
+                self.cls_session.run(
+                    None, {self.cls_inputs[0]: dummy_img, self.cls_inputs[1]: dummy_mask}
+                )
+            else:
+                self.cls_session.run(None, {self.cls_inputs[0]: dummy_img})
 
     @property
     def gradcam_available(self):
@@ -145,16 +190,27 @@ class OnnxBusiPredictor:
         original = np.asarray(image)
         height, width = original.shape[:2]
         x = preprocess(original)[None]
+        x_pair = np.concatenate([x, x[:, :, ::-1, :]], axis=0)
 
-        cls_out = self.cls_session.run(None, {self.cls_input: x})
+        seg_out = self.seg_session.run(None, {self.seg_input: x_pair})[0]
+        mask_prob = 0.5 * (seg_out[0, ..., 0] + seg_out[1, :, ::-1, 0])
+        mask, lesion_area, peak_mask_prob = filter_small_components(
+            mask_prob, threshold=MASK_THRESHOLD, min_pixels=self.min_blob_pixels
+        )
+
+        if len(self.cls_inputs) == 2:
+            m0 = mask_prob[None, ..., None]
+            m1 = mask_prob[:, ::-1][None, ..., None]
+            mask_pair = np.concatenate([m0, m1], axis=0)
+            cls_feed = {self.cls_inputs[0]: x_pair, self.cls_inputs[1]: mask_pair}
+        else:
+            cls_feed = {self.cls_inputs[0]: x_pair}
+
+        cls_out = self.cls_session.run(None, cls_feed)
         cls_map = dict(zip(self.cls_outputs, cls_out))
-        raw_probs = cls_map["probs"][0]
+        raw_probs_pair = cls_map["probs"]
+        raw_probs = 0.5 * (raw_probs_pair[0] + raw_probs_pair[1])
         probs = apply_temperature(raw_probs[None], self.temperature)[0]
-
-        mask_prob = self.seg_session.run(None, {self.seg_input: x})[0][0, ..., 0]
-        mask = mask_prob > MASK_THRESHOLD
-        lesion_area = float(mask.mean())
-        peak_mask_prob = float(mask_prob.max())
 
         class_idx = int(probs.argmax())
         label = CLASSES[class_idx]
@@ -166,6 +222,7 @@ class OnnxBusiPredictor:
             probabilities=prob_dict,
             peak_mask_prob=peak_mask_prob,
             min_confidence=self.min_confidence,
+            min_confidence_by_class=self.min_confidence_by_class,
             min_lesion_area=self.min_lesion_area,
             min_peak_mask_prob=self.min_peak_mask_prob,
             benign_malignant_review_threshold=self.benign_malignant_review_threshold,
@@ -186,12 +243,13 @@ class OnnxBusiPredictor:
         }
         if return_gradcam and self.gradcam_available:
             cam = compute_analytical_gradcam(
-                cls_map["conv_out"],
+                cls_map["conv_out"][:1],
                 class_idx,
                 self.gradcam_head["w1"],
                 self.gradcam_head["b1"],
                 self.gradcam_head["w2"],
-                probs=raw_probs,
+                probs=raw_probs_pair[0],
+                mask_prob=mask_prob,
             )
             result["gradcam"] = cv2.resize(cam, (width, height), interpolation=cv2.INTER_LINEAR)
         return result

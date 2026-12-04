@@ -23,7 +23,9 @@ from src.calibration import (
 from src.data_loader import (
     CLASSES,
     IMG_SIZE,
+    compute_dhash,
     group_near_duplicates,
+    load_busbra_extra,
     load_busi_dataset,
     load_busi_splits,
     load_combined_mask,
@@ -34,12 +36,21 @@ from src.predictor import (
     BusiPredictor,
     compute_gradcam,
     disagreement_note,
+    filter_small_components,
     overlay,
     overlay_heatmap,
     preprocess,
 )
 from src.train_classifier import FINE_TUNE_FROM_LAYER, build_classifier, unfreeze_from_block
-from src.train_segmenter import bce_dice_loss, build_unet, dice_coef, iou_coef, random_artifact_occlusion
+from src.train_segmenter import (
+    UNET_FINE_TUNE_FROM_LAYER,
+    bce_dice_loss,
+    build_unet,
+    dice_coef,
+    iou_coef,
+    random_artifact_occlusion,
+    unfreeze_unet_encoder,
+)
 
 HAS_DATASET = all(os.path.isdir(os.path.join("dataset", c)) for c in CLASSES)
 HAS_MODELS = all(
@@ -94,15 +105,17 @@ def test_iou_is_never_above_dice():
 # Models: right shapes, valid outputs
 # ---------------------------------------------------------------------------
 def test_unet_keeps_image_size():
-    model = build_unet(base_filters=4)
-    out = model(np.zeros((2, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32)).numpy()
+    model = build_unet(base_filters=4, pretrained=False)
+    out = model(np.zeros((2, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32), training=False).numpy()
     assert out.shape == (2, IMG_SIZE, IMG_SIZE, 1)
     assert out.min() >= 0 and out.max() <= 1  # sigmoid probabilities
 
 
 def test_classifier_outputs_probabilities():
     model, _ = build_classifier(pretrained=False)  # no download needed for a shape test
-    out = model(np.zeros((2, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32), training=False).numpy()
+    imgs = np.zeros((2, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32)
+    masks = np.zeros((2, IMG_SIZE, IMG_SIZE, 1), dtype=np.float32)
+    out = model([imgs, masks], training=False).numpy()
     assert out.shape == (2, len(CLASSES))
     np.testing.assert_allclose(out.sum(axis=1), 1.0, rtol=1e-5)  # softmax rows sum to 1
 
@@ -206,13 +219,15 @@ def test_preprocess_dtype_ranges_and_validation():
 
 
 def test_preprocess_matches_data_loader_numerically(tmp_path):
+    from src.data_loader import _load_entries
+
     rng = np.random.default_rng(7)
     rgb = rng.integers(0, 256, (180, 220, 3), dtype=np.uint8)
     png_path = tmp_path / "sample.png"
     cv2.imwrite(str(png_path), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
 
-    img_cv = cv2.cvtColor(cv2.imread(str(png_path), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
-    from_loader = cv2.resize(img_cv, (IMG_SIZE, IMG_SIZE)).astype(np.float32) / 255.0
+    x_loaded, _, _ = _load_entries([("benign/sample.png", str(png_path), 1)])
+    from_loader = x_loaded[0]
 
     with Image.open(png_path) as pim:
         from_preprocess = preprocess(np.array(pim.convert("RGB")))
@@ -242,7 +257,7 @@ def test_overlay_edge_cases():
 def test_model_io_checksum_roundtrip_and_mismatch(tmp_path):
     seg_path = tmp_path / "seg.keras"
     checksums_path = tmp_path / "checksums.json"
-    build_unet(base_filters=4).save(seg_path)
+    build_unet(base_filters=4, pretrained=False).save(seg_path)
 
     digest = record_model_checksum(str(seg_path), checksums_path=str(checksums_path))
     assert len(digest) == 64
@@ -258,7 +273,7 @@ def test_predictor_end_to_end_with_tiny_models(tmp_path):
     """Untrained tiny models: checks the plumbing, not the accuracy."""
     cls_path, seg_path = tmp_path / "cls.keras", tmp_path / "seg.keras"
     build_classifier(pretrained=False)[0].save(cls_path)
-    build_unet(base_filters=4).save(seg_path)
+    build_unet(base_filters=4, pretrained=False).save(seg_path)
 
     predictor = BusiPredictor(str(cls_path), str(seg_path))
     image = np.random.default_rng(1).integers(0, 256, (333, 444), dtype=np.uint8)
@@ -406,7 +421,7 @@ def test_near_duplicate_grouping_keeps_duplicates_in_same_split(tmp_path):
 
 
 def test_unet_groupnorm_and_per_image_bce_dice_loss():
-    model = build_unet(base_filters=4)
+    model = build_unet(base_filters=4, pretrained=False)
     assert any(isinstance(l, tf.keras.layers.GroupNormalization) for l in model.layers)
     assert not any(isinstance(l, tf.keras.layers.BatchNormalization) for l in model.layers)
 
@@ -417,6 +432,20 @@ def test_unet_groupnorm_and_per_image_bce_dice_loss():
 
     occluded = random_artifact_occlusion(tf.zeros((64, 64, 3), dtype=tf.float32))
     assert occluded.shape == (64, 64, 3)
+
+
+def test_unet_unfreeze_keeps_bn_frozen():
+    model = build_unet(base_filters=4, pretrained=False)
+    start_idx = unfreeze_unet_encoder(model, UNET_FINE_TUNE_FROM_LAYER)
+    encoder = model.get_layer("mobilenetv2_encoder")
+    assert start_idx > 0
+    for idx, layer in enumerate(encoder.layers):
+        if idx < start_idx or isinstance(layer, tf.keras.layers.BatchNormalization):
+            assert not layer.trainable
+    assert any(
+        layer.trainable and not isinstance(layer, tf.keras.layers.BatchNormalization)
+        for layer in encoder.layers[start_idx:]
+    )
 
 
 def test_classifier_unfreeze_from_block_keeps_bn_frozen():
@@ -436,10 +465,12 @@ def test_gradcam_and_heatmap_overlay(tmp_path):
     cls_path, seg_path = tmp_path / "cls.keras", tmp_path / "seg.keras"
     cls_model, _ = build_classifier(pretrained=False)
     cls_model.save(cls_path)
-    build_unet(base_filters=4).save(seg_path)
+    build_unet(base_filters=4, pretrained=False).save(seg_path)
 
     x = np.random.default_rng(3).random((1, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32)
-    cam = compute_gradcam(cls_model, x)
+    m = np.zeros((1, IMG_SIZE, IMG_SIZE, 1), dtype=np.float32)
+    m[:, 64:160, 64:160, :] = 0.85
+    cam = compute_gradcam(cls_model, x, mask_prob=m)
     assert cam.shape == (IMG_SIZE, IMG_SIZE)
     assert 0.0 <= float(cam.min()) and float(cam.max()) <= 1.0
 
@@ -453,29 +484,83 @@ def test_gradcam_and_heatmap_overlay(tmp_path):
 
 def test_analytical_gradcam_matches_tensorflow_gradient_tape():
     cls_model, _ = build_classifier(pretrained=False)
-    x = np.random.default_rng(11).random((1, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32)
+    rng = np.random.default_rng(11)
+    x = rng.random((1, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32)
+    m = np.zeros((1, IMG_SIZE, IMG_SIZE, 1), dtype=np.float32)
+    m[0, 64:192, 64:192, 0] = 0.8
 
-    target_idx = next(i for i, l in enumerate(cls_model.layers) if isinstance(l, tf.keras.Model))
-    h = tf.convert_to_tensor(x, dtype=tf.float32)
-    for layer in cls_model.layers[:target_idx]:
-        if not isinstance(layer, tf.keras.layers.InputLayer):
-            h = layer(h, training=False)
-    conv_out = cls_model.layers[target_idx](h, training=False)
-    y = conv_out
-    for layer in cls_model.layers[target_idx + 1 :]:
-        y = layer(y, training=False)
-    probs = y.numpy()[0]
+    backbone_submodel = tf.keras.Model(
+        cls_model.inputs[0], cls_model.get_layer("gradcam_target").output
+    )
+    conv_out = backbone_submodel(tf.convert_to_tensor(x), training=False).numpy()
+    probs = cls_model([x, m], training=False).numpy()[0]
     class_idx = int(np.argmax(probs))
 
-    dense_layers = [l for l in cls_model.layers[target_idx + 1 :] if isinstance(l, tf.keras.layers.Dense)]
-    w1, b1 = dense_layers[0].get_weights()
-    w2, _ = dense_layers[1].get_weights()
+    w1, b1 = cls_model.get_layer("head_dense_1").get_weights()
+    w2, _ = cls_model.get_layer("head_probs").get_weights()
 
     from src.onnx_predictor import compute_analytical_gradcam
 
-    cam_tf = compute_gradcam(cls_model, x, class_idx=class_idx)
-    cam_np = compute_analytical_gradcam(conv_out.numpy(), class_idx, w1, b1, w2, probs=probs)
+    cam_tf = compute_gradcam(cls_model, x, mask_prob=m, class_idx=class_idx)
+    cam_np = compute_analytical_gradcam(
+        conv_out, class_idx, w1, b1, w2, probs=probs, mask_prob=m[0, ..., 0]
+    )
     np.testing.assert_allclose(cam_np, cam_tf, atol=1e-4)
+
+
+def test_filter_small_components_and_per_class_confidence():
+    mask_prob = np.zeros((IMG_SIZE, IMG_SIZE), dtype=np.float32)
+    mask_prob[10:15, 10:15] = 0.95      # 25 px speckle -> should be dropped (< 120)
+    mask_prob[100:120, 100:120] = 0.85  # 400 px lesion -> should be kept (>= 120)
+
+    clean, area, peak = filter_small_components(mask_prob, threshold=0.5, min_pixels=120)
+    assert clean[12, 12] == False
+    assert clean[110, 110] == True
+    assert area == pytest.approx(400.0 / (IMG_SIZE * IMG_SIZE), abs=1e-6)
+    assert peak == pytest.approx(0.85, abs=1e-6)
+
+    speckle_only = np.zeros((IMG_SIZE, IMG_SIZE), dtype=np.float32)
+    speckle_only[5:10, 5:10] = 0.95
+    clean2, area2, peak2 = filter_small_components(speckle_only, threshold=0.5, min_pixels=120)
+    assert not clean2.any() and area2 == 0.0 and peak2 == 0.0
+
+    per_class = {"normal": 0.45, "benign": 0.65, "malignant": 0.55}
+    assert disagreement_note("normal", 0.0, 0.50, min_confidence_by_class=per_class) is None
+    note = disagreement_note("benign", 0.05, 0.60, min_confidence_by_class=per_class)
+    assert note is not None and "Low confidence" in note
+
+
+def test_load_busbra_extra_filters_near_duplicates(tmp_path):
+    root = tmp_path / "BUSBRA"
+    (root / "Images").mkdir(parents=True)
+    (root / "Masks").mkdir(parents=True)
+
+    rng = np.random.default_rng(9)
+    dup_img = rng.integers(0, 256, (80, 90, 3), dtype=np.uint8)
+    uniq_img = rng.integers(0, 256, (80, 90, 3), dtype=np.uint8)
+    mask = np.zeros((80, 90), dtype=np.uint8)
+    mask[20:50, 20:50] = 255
+
+    cv2.imwrite(str(root / "Images" / "bus_0001-l.png"), dup_img)
+    cv2.imwrite(str(root / "Masks" / "mask_0001-l.png"), mask)
+    cv2.imwrite(str(root / "Images" / "bus_0002-l.png"), uniq_img)
+    cv2.imwrite(str(root / "Masks" / "mask_0002-l.png"), mask)
+
+    csv_text = (
+        "ID,Pathology\n"
+        "bus_0001-l,benign\n"
+        "bus_0002-l,malignant\n"
+    )
+    (root / "bus_data.csv").write_text(csv_text, encoding="utf-8")
+
+    dup_gray = cv2.cvtColor(dup_img, cv2.COLOR_BGR2GRAY)
+    exclude = {compute_dhash(dup_gray)}
+
+    X, M, y = load_busbra_extra(extra_dir=str(tmp_path), exclude_hashes=exclude, max_hamming=6)
+    assert len(X) == 1
+    assert X.shape == (1, IMG_SIZE, IMG_SIZE, 3)
+    assert M.shape == (1, IMG_SIZE, IMG_SIZE, 1)
+    assert y.tolist() == [CLASSES.index("malignant")]
 
 
 def test_fastapi_health_predict_auth_and_errors():
