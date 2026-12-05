@@ -717,7 +717,11 @@ def test_local_web_server_serves_ui_and_demo_endpoints(tmp_path):
 
     server = ThreadingHTTPServer(
         ("127.0.0.1", 0),
-        make_handler(web_dir=DEFAULT_WEB_DIR, dataset_dir=str(ds_dir)),
+        make_handler(
+            web_dir=DEFAULT_WEB_DIR,
+            dataset_dir=str(ds_dir),
+            cases_dir=str(tmp_path / "cases"),
+        ),
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -731,6 +735,132 @@ def test_local_web_server_serves_ui_and_demo_endpoints(tmp_path):
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/demo-sample", timeout=5) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
             assert payload["filename"] and payload["image_png_b64"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_case_store_persistence_triage_and_delete(tmp_path):
+    import base64
+    import io
+    from src.case_store import CaseStore, compute_triage
+
+    assert compute_triage("malignant", None)["priority"] == "urgent"
+    assert compute_triage("normal", "Disagree")["priority"] == "review"
+    assert compute_triage("benign", None)["priority"] == "routine"
+    assert compute_triage("normal", None)["priority"] == "clear"
+
+    buf = io.BytesIO()
+    Image.new("RGB", (24, 24), color=(50, 60, 70)).save(buf, format="PNG")
+    img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    store = CaseStore(str(tmp_path / "saved_cases"))
+    c1 = store.save_case(
+        image_b64=img_b64,
+        result={"label": "normal", "confidence": 0.91, "note": None, "lesion_area_pct": 0.0},
+        filename="clear.png",
+    )
+    c2 = store.save_case(
+        image_b64=img_b64,
+        result={"label": "benign", "confidence": 0.84, "note": None, "lesion_area_pct": 4.2},
+        filename="routine.png",
+    )
+    c3 = store.save_case(
+        image_b64=img_b64,
+        result={"label": "normal", "confidence": 0.52, "note": "Low confidence", "lesion_area_pct": 1.0},
+        filename="review.png",
+    )
+    c4 = store.save_case(
+        image_b64=img_b64,
+        result={"label": "malignant", "confidence": 0.89, "note": None, "lesion_area_pct": 9.5},
+        filename="urgent.png",
+    )
+    assert [c["id"] for c in (c1, c2, c3, c4)] == ["USG-0001", "USG-0002", "USG-0003", "USG-0004"]
+
+    reloaded = CaseStore(str(tmp_path / "saved_cases"))
+    listed = reloaded.list_cases()
+    assert [c["id"] for c in listed["cases"]] == ["USG-0004", "USG-0003", "USG-0002", "USG-0001"]
+    assert listed["counts"] == {"all": 4, "urgent": 1, "review": 1, "routine": 1, "clear": 1}
+
+    loaded = reloaded.get_case("USG-0004")
+    assert loaded is not None and loaded["image_png_b64"]
+    assert reloaded.get_case("../etc") is None
+    assert reloaded.get_case_file("USG-0004", "result.json") is None
+    assert reloaded.get_case_file("USG-0004", "scan.png") is not None
+
+    assert reloaded.delete_case("USG-0003") is True
+    assert reloaded.delete_case("USG-0003") is False
+    assert not (tmp_path / "saved_cases" / "USG-0003").exists()
+    assert [c["id"] for c in reloaded.list_cases()["cases"]] == ["USG-0004", "USG-0002", "USG-0001"]
+
+
+def test_cases_endpoints_fastapi_and_local_web(tmp_path):
+    import base64
+    import io
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from fastapi.testclient import TestClient
+    import api.server as srv
+    from src.case_store import CaseStore
+    from src.local_web import DEFAULT_WEB_DIR, make_handler
+
+    buf = io.BytesIO()
+    Image.new("RGB", (20, 20), color=(90, 90, 90)).save(buf, format="PNG")
+    img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    # FastAPI endpoints
+    old_store = getattr(srv.app.state, "case_store", None)
+    try:
+        srv.app.state.case_store = CaseStore(str(tmp_path / "api_cases"))
+        client = TestClient(srv.app)
+        assert client.get("/cases").json()["counts"]["all"] == 0
+        r_post = client.post(
+            "/cases",
+            json={
+                "image_png_b64": img_b64,
+                "result": {"label": "malignant", "confidence": 0.9, "lesion_area_pct": 8.0},
+                "filename": "scan_a.png",
+            },
+        )
+        assert r_post.status_code == 201
+        cid = r_post.json()["id"]
+        assert cid == "USG-0001"
+        assert client.get(f"/cases/{cid}/scan.png").status_code == 200
+        assert client.delete(f"/cases/{cid}").status_code == 200
+        assert client.get(f"/cases/{cid}").status_code == 404
+    finally:
+        srv.app.state.case_store = old_store
+
+    # Local stdlib server endpoints
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        make_handler(web_dir=DEFAULT_WEB_DIR, cases_dir=str(tmp_path / "local_cases")),
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/cases",
+            data=json.dumps(
+                {
+                    "image_png_b64": img_b64,
+                    "result": {"label": "benign", "confidence": 0.8, "lesion_area_pct": 3.0},
+                    "filename": "scan_b.png",
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 201
+            cid = json.loads(resp.read().decode("utf-8"))["id"]
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/cases", timeout=5) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["counts"]["routine"] == 1
+        del_req = urllib.request.Request(f"http://127.0.0.1:{port}/cases/{cid}", method="DELETE")
+        with urllib.request.urlopen(del_req, timeout=5) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["deleted"] is True
     finally:
         server.shutdown()
         server.server_close()

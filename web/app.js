@@ -16,6 +16,10 @@
     gtCanvas: null,
     result: null,
     gtLabel: null,
+    activeCaseId: null,
+    cases: [],
+    counts: { all: 0, urgent: 0, review: 0, routine: 0, clear: 0 },
+    triageFilter: "all",
     showLesion: true,
     showGradcam: true,
     showGt: false,
@@ -48,6 +52,7 @@
     resultEmpty: document.getElementById("result-empty"),
     resultBody: document.getElementById("result-body"),
     classBadge: document.getElementById("class-badge"),
+    caseIdTag: document.getElementById("case-id-tag"),
     confidenceReadout: document.getElementById("confidence-readout"),
     diagnosisMeaning: document.getElementById("diagnosis-meaning"),
     reviewBanner: document.getElementById("review-banner"),
@@ -57,6 +62,8 @@
     metaTime: document.getElementById("meta-time"),
     metaGtRow: document.getElementById("meta-gt-row"),
     metaGtLabel: document.getElementById("meta-gt-label"),
+    triageList: document.getElementById("triage-list"),
+    filterBtns: Array.from(document.querySelectorAll(".triage-filters .chip")),
   };
 
   function buildJetLut() {
@@ -100,6 +107,14 @@
       };
       img.src = url;
     });
+  }
+
+  function imageToPngBase64(img) {
+    const off = document.createElement("canvas");
+    off.width = img.naturalWidth || img.width;
+    off.height = img.naturalHeight || img.height;
+    off.getContext("2d").drawImage(img, 0, 0);
+    return off.toDataURL("image/png").split(",")[1];
   }
 
   function buildContourMaskLayer(maskImg, width, height, rgb, fillAlpha) {
@@ -243,6 +258,25 @@
     els.errorBanner.hidden = false;
   }
 
+  function clearActiveScan() {
+    state.scanImg = null;
+    state.maskCanvas = null;
+    state.gradcamCanvas = null;
+    state.gtCanvas = null;
+    state.result = null;
+    state.gtLabel = null;
+    state.activeCaseId = null;
+
+    els.resultEmpty.hidden = false;
+    els.resultBody.hidden = true;
+    els.reviewBanner.hidden = true;
+    els.probsCard.hidden = true;
+    els.metaCard.hidden = true;
+    els.caseIdTag.hidden = true;
+    els.toggleGt.hidden = true;
+    renderViewer();
+  }
+
   function renderResults() {
     const res = state.result;
     if (!res) return;
@@ -255,6 +289,13 @@
     const label = res.label;
     els.classBadge.textContent = label;
     els.classBadge.className = `class-badge ${label}`;
+
+    if (state.activeCaseId) {
+      els.caseIdTag.textContent = state.activeCaseId;
+      els.caseIdTag.hidden = false;
+    } else {
+      els.caseIdTag.hidden = true;
+    }
 
     const confPct = Math.round((res.confidence || 0) * 100);
     const calSuffix = res.calibrated ? "calibrated" : "uncalibrated";
@@ -287,14 +328,180 @@
     }
   }
 
-  async function analyseBlob(blob, filename = "scan.png", { gtMaskB64 = null, gtLabel = null } = {}) {
+  function formatTime(isoStr) {
+    if (!isoStr) return "";
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+
+  function renderTriageQueue() {
+    for (const key of ["all", "urgent", "review", "routine", "clear"]) {
+      const el = document.getElementById(`count-${key}`);
+      if (el) el.textContent = String((state.counts && state.counts[key]) || 0);
+    }
+
+    const visible =
+      state.triageFilter === "all"
+        ? state.cases
+        : state.cases.filter((c) => c.triage && c.triage.priority === state.triageFilter);
+
+    els.triageList.innerHTML = "";
+    if (!visible.length) {
+      const empty = document.createElement("p");
+      empty.className = "triage-empty";
+      empty.textContent = state.cases.length ? "No scans in this filter" : "No saved scans";
+      els.triageList.appendChild(empty);
+      return;
+    }
+
+    for (const item of visible) {
+      const row = document.createElement("div");
+      row.className = `triage-row${item.id === state.activeCaseId ? " selected" : ""}`;
+      row.setAttribute("role", "button");
+      row.setAttribute("tabindex", "0");
+
+      const thumb = document.createElement("img");
+      thumb.className = "triage-thumb";
+      thumb.src = item.thumbnail_url || `/cases/${item.id}/scan.png`;
+      thumb.alt = item.id;
+
+      const idSpan = document.createElement("span");
+      idSpan.className = "triage-id";
+      idSpan.textContent = item.id;
+
+      const prio = (item.triage && item.triage.priority) || "clear";
+      const prioLabel = (item.triage && item.triage.label) || "Clear";
+      const badge = document.createElement("span");
+      badge.className = `triage-badge ${prio}`;
+      badge.textContent = prioLabel;
+
+      const summary = document.createElement("span");
+      summary.className = "triage-summary";
+      const confPct = Math.round((item.confidence || 0) * 100);
+      summary.textContent = `${item.label} ${confPct}% · ${Number(item.lesion_area_pct || 0).toFixed(1)}% area`;
+
+      const meta = document.createElement("span");
+      meta.className = "triage-meta";
+      const timeStr = formatTime(item.created_at);
+      meta.textContent = timeStr ? `${item.filename} · ${timeStr}` : item.filename;
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-delete";
+      delBtn.textContent = "Delete";
+      delBtn.setAttribute("aria-label", `Delete ${item.id}`);
+      delBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        deleteCaseById(item.id);
+      });
+
+      row.append(thumb, idSpan, badge, summary, meta, delBtn);
+      row.addEventListener("click", () => openSavedCase(item.id));
+      row.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openSavedCase(item.id);
+        }
+      });
+      els.triageList.appendChild(row);
+    }
+  }
+
+  async function loadCases() {
+    try {
+      const resp = await fetch("/cases");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      state.cases = Array.isArray(data.cases) ? data.cases : [];
+      state.counts = data.counts || state.counts;
+      renderTriageQueue();
+    } catch {
+      // Ignore if backend has not been updated yet
+    }
+  }
+
+  async function applyDecodedState(scanImg, data, { gtMaskB64 = null, gtLabel = null, caseId = null } = {}) {
+    const w = scanImg.naturalWidth || scanImg.width;
+    const h = scanImg.naturalHeight || scanImg.height;
+    const [maskImg, gradImg, gtImg] = await Promise.all([
+      data.mask_png_b64 ? decodeBase64Image(data.mask_png_b64) : Promise.resolve(null),
+      data.gradcam_png_b64 ? decodeBase64Image(data.gradcam_png_b64) : Promise.resolve(null),
+      gtMaskB64 ? decodeBase64Image(gtMaskB64) : Promise.resolve(null),
+    ]);
+
+    state.scanImg = scanImg;
+    state.maskCanvas = maskImg ? buildContourMaskLayer(maskImg, w, h, [230, 57, 70], 0.34) : null;
+    state.gradcamCanvas = gradImg ? buildJetHeatmapLayer(gradImg, w, h) : null;
+    state.gtCanvas = gtImg ? buildContourMaskLayer(gtImg, w, h, [22, 163, 74], 0.28) : null;
+    state.gtLabel = gtLabel;
+    state.result = data;
+    state.activeCaseId = caseId;
+
+    const hasGt = Boolean(state.gtCanvas);
+    els.toggleGt.hidden = !hasGt;
+    if (!hasGt) {
+      state.showGt = false;
+      els.toggleGt.classList.remove("active");
+      els.toggleGt.setAttribute("aria-pressed", "false");
+    }
+
+    els.toggleGradcam.disabled = !state.gradcamCanvas;
+    renderViewer();
+    renderResults();
+    renderTriageQueue();
+  }
+
+  async function openSavedCase(caseId) {
+    showError("");
+    els.loadingScrim.hidden = false;
+    try {
+      const resp = await fetch(`/cases/${encodeURIComponent(caseId)}`);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.image_png_b64) {
+        throw new Error(data.detail || `Could not load ${caseId}.`);
+      }
+      const scanImg = await decodeBase64Image(data.image_png_b64);
+      await applyDecodedState(scanImg, data, {
+        gtMaskB64: data.gt_mask_png_b64 || null,
+        gtLabel: data.gt_label || null,
+        caseId: data.id,
+      });
+    } catch (err) {
+      showError(err && err.message ? err.message : `Could not open ${caseId}.`);
+    } finally {
+      els.loadingScrim.hidden = true;
+    }
+  }
+
+  async function deleteCaseById(caseId) {
+    showError("");
+    try {
+      const resp = await fetch(`/cases/${encodeURIComponent(caseId)}`, { method: "DELETE" });
+      if (!resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        throw new Error(data.detail || `Could not delete ${caseId}.`);
+      }
+      if (state.activeCaseId === caseId) {
+        clearActiveScan();
+      }
+      await loadCases();
+    } catch (err) {
+      showError(err && err.message ? err.message : `Could not delete ${caseId}.`);
+    }
+  }
+
+  async function analyseBlob(
+    blob,
+    filename = "scan.png",
+    { gtMaskB64 = null, gtLabel = null, source = "upload" } = {}
+  ) {
     showError("");
     els.loadingScrim.hidden = false;
 
     try {
       const scanImg = await loadFileImage(blob);
-      const w = scanImg.naturalWidth || scanImg.width;
-      const h = scanImg.naturalHeight || scanImg.height;
+      const imagePngB64 = imageToPngBase64(scanImg);
 
       const form = new FormData();
       form.append("file", blob, filename);
@@ -306,30 +513,34 @@
         throw new Error(data.detail || `Prediction request failed (${resp.status}).`);
       }
 
-      const [maskImg, gradImg, gtImg] = await Promise.all([
-        data.mask_png_b64 ? decodeBase64Image(data.mask_png_b64) : Promise.resolve(null),
-        data.gradcam_png_b64 ? decodeBase64Image(data.gradcam_png_b64) : Promise.resolve(null),
-        gtMaskB64 ? decodeBase64Image(gtMaskB64) : Promise.resolve(null),
-      ]);
-
-      state.scanImg = scanImg;
-      state.maskCanvas = maskImg ? buildContourMaskLayer(maskImg, w, h, [230, 57, 70], 0.34) : null;
-      state.gradcamCanvas = gradImg ? buildJetHeatmapLayer(gradImg, w, h) : null;
-      state.gtCanvas = gtImg ? buildContourMaskLayer(gtImg, w, h, [22, 163, 74], 0.28) : null;
-      state.gtLabel = gtLabel;
-      state.result = data;
-
-      const hasGt = Boolean(state.gtCanvas);
-      els.toggleGt.hidden = !hasGt;
-      if (!hasGt) {
-        state.showGt = false;
-        els.toggleGt.classList.remove("active");
-        els.toggleGt.setAttribute("aria-pressed", "false");
+      let savedCaseId = null;
+      try {
+        const saveResp = await fetch("/cases", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            image_png_b64: imagePngB64,
+            result: data,
+            filename,
+            source,
+            gt_mask_png_b64: gtMaskB64,
+            gt_label: gtLabel,
+          }),
+        });
+        if (saveResp.ok) {
+          const saved = await saveResp.json();
+          savedCaseId = saved.id || null;
+        }
+      } catch {
+        // Still display prediction even if persistence endpoint fails
       }
 
-      els.toggleGradcam.disabled = !state.gradcamCanvas;
-      renderViewer();
-      renderResults();
+      await applyDecodedState(scanImg, data, {
+        gtMaskB64,
+        gtLabel,
+        caseId: savedCaseId,
+      });
+      await loadCases();
     } catch (err) {
       showError(err && err.message ? err.message : "Could not analyse ultrasound image.");
     } finally {
@@ -368,7 +579,7 @@
     els.fileInput.addEventListener("change", (e) => {
       const file = e.target.files && e.target.files[0];
       if (file) {
-        analyseBlob(file, file.name);
+        analyseBlob(file, file.name, { source: "upload" });
         els.fileInput.value = "";
       }
     });
@@ -396,6 +607,7 @@
         await analyseBlob(blob, data.filename || "sample.png", {
           gtMaskB64: data.gt_mask_png_b64 || null,
           gtLabel: data.true_label || null,
+          source: "sample",
         });
       } catch (err) {
         els.loadingScrim.hidden = true;
@@ -419,7 +631,7 @@
 
     els.lightbox.addEventListener("drop", (e) => {
       const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-      if (file) analyseBlob(file, file.name);
+      if (file) analyseBlob(file, file.name, { source: "upload" });
     });
 
     document.addEventListener("paste", (e) => {
@@ -428,7 +640,7 @@
       for (const item of items) {
         if (item.type && item.type.startsWith("image/")) {
           const blob = item.getAsFile();
-          if (blob) analyseBlob(blob, "pasted.png");
+          if (blob) analyseBlob(blob, "pasted.png", { source: "upload" });
           break;
         }
       }
@@ -464,8 +676,21 @@
       state.opacity = Number(e.target.value) / 100;
       renderViewer();
     });
+
+    els.filterBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.triageFilter = btn.dataset.filter || "all";
+        els.filterBtns.forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-pressed", String(active));
+        });
+        renderTriageQueue();
+      });
+    });
   }
 
   wireControls();
   checkHealth();
+  loadCases();
 })();

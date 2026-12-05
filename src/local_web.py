@@ -13,10 +13,13 @@ import urllib.error
 import urllib.request
 import webbrowser
 
+from src.case_store import CaseStore
+
 DEFAULT_API_URL = "https://breast-usg-api-qvlnar2aza-as.a.run.app"
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_WEB_DIR = os.path.join(PROJECT_ROOT, "web")
 DEFAULT_DATASET_DIR = os.path.join(PROJECT_ROOT, "dataset")
+DEFAULT_CASES_DIR = os.path.join(PROJECT_ROOT, "saved_cases")
 
 
 def find_demo_images(dataset_dir=DEFAULT_DATASET_DIR):
@@ -75,10 +78,17 @@ def build_demo_sample_payload(dataset_dir=DEFAULT_DATASET_DIR, rng=None):
     }
 
 
-def make_handler(web_dir=DEFAULT_WEB_DIR, dataset_dir=DEFAULT_DATASET_DIR, api_url=DEFAULT_API_URL, api_key=None):
-    """Create a ThreadingHTTPServer request handler bound to web_dir and api_url."""
+def make_handler(
+    web_dir=DEFAULT_WEB_DIR,
+    dataset_dir=DEFAULT_DATASET_DIR,
+    api_url=DEFAULT_API_URL,
+    api_key=None,
+    cases_dir=DEFAULT_CASES_DIR,
+):
+    """Create a ThreadingHTTPServer request handler bound to web_dir, api_url, and CaseStore."""
     web_root = os.path.abspath(web_dir)
     upstream = api_url.rstrip("/")
+    store = CaseStore(cases_dir)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):  # noqa: A002
@@ -94,6 +104,13 @@ def make_handler(web_dir=DEFAULT_WEB_DIR, dataset_dir=DEFAULT_DATASET_DIR, api_u
 
         def _send_json(self, status, payload):
             self._send_bytes(status, json.dumps(payload).encode("utf-8"), "application/json")
+
+        def _read_json_body(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                raise ValueError("Request body is empty.")
+            raw = self.rfile.read(length)
+            return json.loads(raw.decode("utf-8"))
 
         def _serve_file(self, rel_path):
             full_path = os.path.abspath(os.path.join(web_root, rel_path.lstrip("/")))
@@ -151,6 +168,24 @@ def make_handler(web_dir=DEFAULT_WEB_DIR, dataset_dir=DEFAULT_DATASET_DIR, api_u
                     self._send_json(404, {"detail": "No local dataset scans found."})
                 else:
                     self._send_json(200, sample)
+            elif path == "/cases":
+                self._send_json(200, store.list_cases())
+            elif path.startswith("/cases/"):
+                parts = [p for p in path[len("/cases/") :].split("/") if p]
+                if len(parts) == 1:
+                    case = store.get_case(parts[0])
+                    if case is None:
+                        self._send_json(404, {"detail": "Case not found."})
+                    else:
+                        self._send_json(200, case)
+                elif len(parts) == 2:
+                    raw = store.get_case_file(parts[0], parts[1])
+                    if raw is None:
+                        self._send_json(404, {"detail": "Case file not found."})
+                    else:
+                        self._send_bytes(200, raw, "image/png")
+                else:
+                    self._send_json(404, {"detail": "Not found"})
             else:
                 self._send_json(404, {"detail": "Not found"})
 
@@ -158,8 +193,33 @@ def make_handler(web_dir=DEFAULT_WEB_DIR, dataset_dir=DEFAULT_DATASET_DIR, api_u
             path = self.path.split("?", 1)[0]
             if path == "/predict":
                 self._proxy("POST", "/predict")
+            elif path == "/cases":
+                try:
+                    payload = self._read_json_body()
+                    saved = store.save_case(
+                        image_b64=payload.get("image_png_b64"),
+                        result=payload.get("result") or {},
+                        filename=payload.get("filename") or "scan.png",
+                        source=payload.get("source") or "upload",
+                        gt_mask_b64=payload.get("gt_mask_png_b64"),
+                        gt_label=payload.get("gt_label"),
+                    )
+                    self._send_json(201, saved)
+                except (ValueError, json.JSONDecodeError) as exc:
+                    self._send_json(400, {"detail": str(exc)})
             else:
                 self._send_json(404, {"detail": "Not found"})
+
+        def do_DELETE(self):
+            path = self.path.split("?", 1)[0]
+            if path.startswith("/cases/"):
+                parts = [p for p in path[len("/cases/") :].split("/") if p]
+                if len(parts) == 1 and store.delete_case(parts[0]):
+                    self._send_json(200, {"deleted": True, "id": parts[0]})
+                    return
+                self._send_json(404, {"detail": "Case not found."})
+                return
+            self._send_json(404, {"detail": "Not found"})
 
     return Handler
 
@@ -169,6 +229,7 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8501)
     parser.add_argument("--api-url", default=os.getenv("BUSI_API_URL") or DEFAULT_API_URL)
+    parser.add_argument("--cases-dir", default=os.getenv("BUSI_CASES_DIR") or DEFAULT_CASES_DIR)
     parser.add_argument("--open", action="store_true", help="Open the browser after binding.")
     args = parser.parse_args()
 
@@ -178,6 +239,7 @@ def main():
         dataset_dir=DEFAULT_DATASET_DIR,
         api_url=args.api_url,
         api_key=api_key,
+        cases_dir=args.cases_dir,
     )
     server = ThreadingHTTPServer((args.host, args.port), handler)
     url = f"http://localhost:{args.port}"

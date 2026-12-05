@@ -94,7 +94,10 @@
 
         <div class="result-body" id="result-body" hidden>
           <div class="diagnosis-header">
-            <span class="class-badge" id="class-badge">Normal</span>
+            <div class="diagnosis-tags">
+              <span class="class-badge" id="class-badge">Normal</span>
+              <span class="case-id-tag" id="case-id-tag" hidden></span>
+            </div>
             <span class="confidence-readout" id="confidence-readout">0% calibrated</span>
           </div>
           <p class="diagnosis-meaning" id="diagnosis-meaning"></p>
@@ -145,6 +148,35 @@
       <p class="disclaimer">Educational project only. Not a medical device.</p>
     </aside>
   </main>
+
+  <section class="triage-section" aria-label="Triage queue">
+    <div class="panel triage-panel">
+      <div class="triage-header">
+        <h2 class="triage-title">Triage</h2>
+        <div class="triage-filters" role="group" aria-label="Filter by triage priority">
+          <button type="button" class="chip active" data-filter="all" aria-pressed="true">
+            All <span class="filter-count" id="count-all">0</span>
+          </button>
+          <button type="button" class="chip" data-filter="urgent" aria-pressed="false">
+            Urgent <span class="filter-count" id="count-urgent">0</span>
+          </button>
+          <button type="button" class="chip" data-filter="review" aria-pressed="false">
+            Review <span class="filter-count" id="count-review">0</span>
+          </button>
+          <button type="button" class="chip" data-filter="routine" aria-pressed="false">
+            Routine <span class="filter-count" id="count-routine">0</span>
+          </button>
+          <button type="button" class="chip" data-filter="clear" aria-pressed="false">
+            Clear <span class="filter-count" id="count-clear">0</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="triage-list" id="triage-list">
+        <p class="triage-empty">No saved scans</p>
+      </div>
+    </div>
+  </section>
 
   <script src="/assets/app.js"></script>
 </body>
