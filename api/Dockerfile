@@ -17,6 +17,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
 
 COPY --chown=user:user src ./src
 COPY --chown=user:user api ./api
+COPY --chown=user:user web ./web
 RUN mkdir -p onnx_models && chown -R user:user /home/user/app
 
 USER user

@@ -686,6 +686,56 @@ def test_remote_api_client_roundtrip():
         srv.app.state.predictor = old_pred
 
 
+def test_fastapi_serves_web_ui_and_assets():
+    from fastapi.testclient import TestClient
+    import api.server as srv
+
+    client = TestClient(srv.app)
+    r_index = client.get("/")
+    assert r_index.status_code == 200
+    assert "Breast Ultrasound Screening" in r_index.text
+
+    assert client.get("/assets/styles.css").status_code == 200
+    assert client.get("/assets/app.js").status_code == 200
+
+    r_api = client.get("/api")
+    assert r_api.status_code == 200
+    assert r_api.json()["runtime"] == "onnxruntime"
+
+
+def test_local_web_server_serves_ui_and_demo_endpoints(tmp_path):
+    import json
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from src.local_web import DEFAULT_WEB_DIR, build_demo_sample_payload, make_handler
+
+    ds_dir = tmp_path / "dataset"
+    _make_synthetic_busi(str(ds_dir))
+    sample = build_demo_sample_payload(str(ds_dir))
+    assert sample is not None and sample["image_png_b64"]
+
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        make_handler(web_dir=DEFAULT_WEB_DIR, dataset_dir=str(ds_dir)),
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+            assert resp.status == 200
+            assert b"Breast Ultrasound Screening" in resp.read()
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/demo-available", timeout=5) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["available"] is True
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/demo-sample", timeout=5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+            assert payload["filename"] and payload["image_png_b64"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 # ---------------------------------------------------------------------------
 # Real data and real trained models (skipped when not available)
 # ---------------------------------------------------------------------------

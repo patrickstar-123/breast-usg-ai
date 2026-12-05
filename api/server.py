@@ -7,6 +7,9 @@ import os
 import time
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -16,6 +19,8 @@ logger = logging.getLogger("busi_api")
 
 MODELS_DIR = os.getenv("BUSI_ONNX_DIR", "onnx_models")
 MAX_UPLOAD_BYTES = int(float(os.getenv("MAX_UPLOAD_MB", "10")) * 1024 * 1024)
+WEB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
+WEB_INDEX_PATH = os.path.join(WEB_DIR, "index.html")
 
 
 def _encode_bool_mask_png_b64(mask):
@@ -65,9 +70,28 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_cors_raw = os.getenv("CORS_ORIGINS", "*")
+_cors_origins = [o.strip() for o in _cors_raw.split(",") if o.strip()] or ["*"]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+if os.path.isdir(WEB_DIR):
+    app.mount("/assets", StaticFiles(directory=WEB_DIR), name="assets")
+
 
 @app.get("/")
 def root():
+    if os.path.isfile(WEB_INDEX_PATH):
+        return FileResponse(WEB_INDEX_PATH, media_type="text/html")
+    return api_info()
+
+
+@app.get("/api")
+def api_info():
     return {
         "service": "Breast USG AI Inference API",
         "runtime": "onnxruntime",
