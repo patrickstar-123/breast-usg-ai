@@ -1,4 +1,4 @@
 {
-  "busi_classifier.keras": "2fad07438f6d59ed3b87d54e4939a18b1944dabab6fd4fbe583939f86cfdda2c",
-  "busi_segmenter.keras": "846338bf237df474db90067e645f4e1c52422460e5ce22920ebdfaefa4e374a6"
+  "busi_classifier.keras": "94aca32e02006b6d7b313a611b8232eee08a339e56f21640f594eddcaf93459b",
+  "busi_segmenter.keras": "5ca28c8d2dd74cbf611a4137ecfa14011f96c2d180d29a8039813214b7e21481"
 }

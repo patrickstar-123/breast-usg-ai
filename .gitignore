@@ -1,6 +1,7 @@
 venv/
 .venv/
 dataset/
+dataset_extra/
 saved_models/*.keras
 onnx_models/*.onnx
 onnx_models/*.npz

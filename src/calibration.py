@@ -4,6 +4,8 @@ import os
 
 import numpy as np
 
+from src.image_utils import MIN_BLOB_PIXELS, filter_small_components
+
 CALIBRATION_FILENAME = "calibration.json"
 
 
@@ -103,12 +105,18 @@ def _needs_review(
     peak_mask_prob,
     *,
     min_confidence,
+    min_confidence_by_class=None,
     min_lesion_area,
     min_peak_mask_prob,
     benign_malignant_review_threshold,
 ):
     confidence = max(probabilities.values())
-    if confidence < min_confidence:
+    effective_min_conf = (
+        float(min_confidence_by_class.get(label, min_confidence))
+        if min_confidence_by_class
+        else float(min_confidence)
+    )
+    if confidence < effective_min_conf:
         return True
     if label == "benign" and probabilities.get("malignant", 0.0) >= benign_malignant_review_threshold:
         return True
@@ -140,48 +148,83 @@ def tune_review_thresholds(
     normal_idx = classes.index("normal")
     malignant_idx = classes.index("malignant")
     preds = val_probs.argmax(axis=1)
-    areas = (val_mask_probs > mask_threshold).reshape(len(val_mask_probs), -1).mean(axis=1)
-    peaks = val_mask_probs.reshape(len(val_mask_probs), -1).max(axis=1)
     prob_dicts = [{c: float(p) for c, p in zip(classes, row)} for row in val_probs]
+
+    h, w = val_mask_probs.shape[1:3]
+    blob_candidates = (64, 100, MIN_BLOB_PIXELS, 160, 200) if (h * w) >= 64 * 64 else (1,)
+    filtered_by_blob = {}
+    for min_px in blob_candidates:
+        areas_px = np.zeros(len(val_mask_probs), dtype=np.float32)
+        peaks_px = np.zeros(len(val_mask_probs), dtype=np.float32)
+        for i in range(len(val_mask_probs)):
+            _, areas_px[i], peaks_px[i] = filter_small_components(
+                val_mask_probs[i], threshold=mask_threshold, min_pixels=min_px
+            )
+        filtered_by_blob[min_px] = (areas_px, peaks_px)
+
+    is_mal = y_val == malignant_idx
+    is_lesion = y_val != normal_idx
+    is_normal = y_val == normal_idx
+    called_normal = preds == normal_idx
+    normal_total = max(1, int(is_normal.sum()))
 
     best_score = None
     best_params = None
     best_counts = None
 
-    for bm_thresh in (0.15, 0.20, 0.25, 0.30):
-        for min_area in (0.002, 0.003, 0.005):
-            for min_peak in (0.65, 0.70, 0.80):
-                flagged = np.array([
-                    _needs_review(
-                        classes[preds[i]],
-                        prob_dicts[i],
-                        float(areas[i]),
-                        float(peaks[i]),
-                        min_confidence=min_confidence,
-                        min_lesion_area=min_area,
-                        min_peak_mask_prob=min_peak,
-                        benign_malignant_review_threshold=bm_thresh,
-                    )
-                    for i in range(len(y_val))
-                ])
-                mal_unflagged = int(((y_val == malignant_idx) & (preds != malignant_idx) & ~flagged).sum())
-                normal_total = max(1, int((y_val == normal_idx).sum()))
-                normal_flagged_rate = float(((y_val == normal_idx) & flagged).sum() / normal_total)
-                total_flagged_rate = float(flagged.mean()) if len(flagged) else 0.0
-                score = (mal_unflagged, normal_flagged_rate, total_flagged_rate)
+    for min_px, (areas, peaks) in filtered_by_blob.items():
+        for min_conf_normal in (0.45, 0.50, 0.55, 0.60):
+            for min_conf_benign in (0.55, 0.60, 0.65, 0.70):
+                conf_map = {
+                    "normal": min_conf_normal,
+                    "benign": min_conf_benign,
+                    "malignant": 0.55,
+                }
+                for bm_thresh in (0.10, 0.15, 0.20, 0.25, 0.30):
+                    for min_area in (0.002, 0.003, 0.005):
+                        for min_peak in (0.70, 0.80, 0.90):
+                            flagged = np.array([
+                                _needs_review(
+                                    classes[preds[i]],
+                                    prob_dicts[i],
+                                    float(areas[i]),
+                                    float(peaks[i]),
+                                    min_confidence=min_confidence,
+                                    min_confidence_by_class=conf_map,
+                                    min_lesion_area=min_area,
+                                    min_peak_mask_prob=min_peak,
+                                    benign_malignant_review_threshold=bm_thresh,
+                                )
+                                for i in range(len(y_val))
+                            ])
+                            mal_norm_unflagged = int((is_mal & called_normal & ~flagged).sum())
+                            mal_unflagged = int((is_mal & (preds != malignant_idx) & ~flagged).sum())
+                            lesions_missed_unflagged = int((is_lesion & called_normal & ~flagged).sum())
+                            normal_flagged_rate = float((is_normal & flagged).sum() / normal_total)
+                            total_flagged_rate = float(flagged.mean()) if len(flagged) else 0.0
+                            score = (
+                                mal_norm_unflagged,
+                                mal_unflagged,
+                                lesions_missed_unflagged,
+                                normal_flagged_rate,
+                                total_flagged_rate,
+                            )
 
-                if best_score is None or score < best_score:
-                    best_score = score
-                    best_params = {
-                        "benign_malignant_review_threshold": bm_thresh,
-                        "min_lesion_area": min_area,
-                        "min_peak_mask_prob": min_peak,
-                    }
-                    best_counts = {
-                        "val_malignant_unflagged_errors": mal_unflagged,
-                        "val_normal_flagged_pct": round(normal_flagged_rate * 100.0, 2),
-                        "val_total_flagged_pct": round(total_flagged_rate * 100.0, 2),
-                    }
+                            if best_score is None or score < best_score:
+                                best_score = score
+                                best_params = {
+                                    "min_blob_pixels": int(min_px),
+                                    "min_confidence": float(min_confidence),
+                                    "min_confidence_by_class": conf_map,
+                                    "benign_malignant_review_threshold": bm_thresh,
+                                    "min_lesion_area": min_area,
+                                    "min_peak_mask_prob": min_peak,
+                                }
+                                best_counts = {
+                                    "val_malignant_unflagged_errors": mal_unflagged,
+                                    "val_normal_flagged_pct": round(normal_flagged_rate * 100.0, 2),
+                                    "val_total_flagged_pct": round(total_flagged_rate * 100.0, 2),
+                                }
 
     return {**best_params, **best_counts}
 
