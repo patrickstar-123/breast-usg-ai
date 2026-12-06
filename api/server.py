@@ -6,16 +6,22 @@ import logging
 import os
 import time
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from src.case_store import CaseStore
 from src.onnx_predictor import OnnxBusiPredictor, ensure_model_files
 
 logger = logging.getLogger("busi_api")
 
 MODELS_DIR = os.getenv("BUSI_ONNX_DIR", "onnx_models")
 MAX_UPLOAD_BYTES = int(float(os.getenv("MAX_UPLOAD_MB", "10")) * 1024 * 1024)
+WEB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
+WEB_INDEX_PATH = os.path.join(WEB_DIR, "index.html")
 
 
 def _encode_bool_mask_png_b64(mask):
@@ -65,9 +71,29 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_cors_raw = os.getenv("CORS_ORIGINS", "*")
+_cors_origins = [o.strip() for o in _cors_raw.split(",") if o.strip()] or ["*"]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+)
+app.state.case_store = CaseStore(os.getenv("BUSI_CASES_DIR", "saved_cases"))
+
+if os.path.isdir(WEB_DIR):
+    app.mount("/assets", StaticFiles(directory=WEB_DIR), name="assets")
+
 
 @app.get("/")
 def root():
+    if os.path.isfile(WEB_INDEX_PATH):
+        return FileResponse(WEB_INDEX_PATH, media_type="text/html")
+    return api_info()
+
+
+@app.get("/api")
+def api_info():
     return {
         "service": "Breast USG AI Inference API",
         "runtime": "onnxruntime",
@@ -139,3 +165,60 @@ async def predict(
         "gradcam_png_b64": gradcam_b64,
         "inference_ms": inference_ms,
     }
+
+
+def _get_case_store() -> CaseStore:
+    store = getattr(app.state, "case_store", None)
+    if store is None:
+        store = CaseStore(os.getenv("BUSI_CASES_DIR", "saved_cases"))
+        app.state.case_store = store
+    return store
+
+
+@app.get("/cases")
+def list_cases():
+    return _get_case_store().list_cases()
+
+
+@app.post("/cases")
+async def create_case(request: Request):
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+
+    try:
+        saved = _get_case_store().save_case(
+            image_b64=payload.get("image_png_b64"),
+            result=payload.get("result") or {},
+            filename=payload.get("filename") or "scan.png",
+            source=payload.get("source") or "upload",
+            gt_mask_b64=payload.get("gt_mask_png_b64"),
+            gt_label=payload.get("gt_label"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse(status_code=201, content=saved)
+
+
+@app.get("/cases/{case_id}")
+def get_case(case_id: str):
+    case = _get_case_store().get_case(case_id)
+    if case is None:
+        raise HTTPException(status_code=404, detail="Case not found.")
+    return case
+
+
+@app.get("/cases/{case_id}/{filename}")
+def get_case_file(case_id: str, filename: str):
+    raw = _get_case_store().get_case_file(case_id, filename)
+    if raw is None:
+        raise HTTPException(status_code=404, detail="Case file not found.")
+    return Response(content=raw, media_type="image/png")
+
+
+@app.delete("/cases/{case_id}")
+def delete_case(case_id: str):
+    if not _get_case_store().delete_case(case_id):
+        raise HTTPException(status_code=404, detail="Case not found.")
+    return {"deleted": True, "id": case_id}

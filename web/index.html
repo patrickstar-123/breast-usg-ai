@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Breast Ultrasound Screening</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <h1 class="brand-title">Breast Ultrasound Screening</h1>
+    </div>
+    <div class="topbar-actions">
+      <div class="status-pill" id="api-status" title="Inference API status">
+        <span class="status-dot" id="status-dot"></span>
+        <span id="status-text">Connecting</span>
+      </div>
+      <button type="button" class="btn btn-secondary" id="sample-btn" hidden>Sample</button>
+      <label class="btn btn-primary" for="file-input" tabindex="0" id="upload-label">
+        Upload scan
+      </label>
+      <input id="file-input" type="file" accept="image/png,image/jpeg,image/bmp,image/webp" hidden />
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="viewer-column" aria-label="Ultrasound scan viewer">
+      <div class="lightbox" id="lightbox" tabindex="0">
+        <div class="drop-prompt" id="drop-prompt">
+          <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="17 8 12 3 7 8" />
+            <line x1="12" y1="3" x2="12" y2="15" />
+          </svg>
+          <p class="drop-text">Drop an ultrasound image here, paste from clipboard, or click Upload scan</p>
+        </div>
+
+        <canvas id="scan-canvas" hidden></canvas>
+        <div class="split-view" id="split-view" hidden>
+          <figure class="split-pane">
+            <canvas id="canvas-orig"></canvas>
+            <figcaption>Original</figcaption>
+          </figure>
+          <figure class="split-pane">
+            <canvas id="canvas-lesion"></canvas>
+            <figcaption>Lesion</figcaption>
+          </figure>
+          <figure class="split-pane" id="split-gradcam-pane">
+            <canvas id="canvas-gradcam"></canvas>
+            <figcaption>Grad-CAM</figcaption>
+          </figure>
+        </div>
+
+        <div class="loading-scrim" id="loading-scrim" hidden>
+          <div class="spinner" aria-hidden="true"></div>
+          <span>Analysing scan</span>
+        </div>
+      </div>
+
+      <div class="toolbar" id="viewer-toolbar">
+        <div class="toggle-group" role="group" aria-label="Overlay layers">
+          <button type="button" class="chip active" id="toggle-lesion" aria-pressed="true">Lesion</button>
+          <button type="button" class="chip active" id="toggle-gradcam" aria-pressed="true">Grad-CAM</button>
+          <button type="button" class="chip" id="toggle-gt" aria-pressed="false" hidden>Ground truth</button>
+        </div>
+
+        <div class="toolbar-right">
+          <div class="segmented" role="group" aria-label="View mode">
+            <button type="button" class="seg-btn active" id="mode-overlay" aria-pressed="true">Overlay</button>
+            <button type="button" class="seg-btn" id="mode-split" aria-pressed="false">Split</button>
+          </div>
+          <label class="opacity-control" for="opacity-slider">
+            <span>Opacity</span>
+            <input id="opacity-slider" type="range" min="10" max="85" value="40" />
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <aside class="readout-column" aria-label="Screening result">
+      <div class="panel error-banner" id="error-banner" role="alert" hidden></div>
+
+      <div class="panel result-card" id="result-card">
+        <div class="result-empty" id="result-empty">
+          <p>No scan loaded</p>
+        </div>
+
+        <div class="result-body" id="result-body" hidden>
+          <div class="diagnosis-header">
+            <div class="diagnosis-tags">
+              <span class="class-badge" id="class-badge">Normal</span>
+              <span class="case-id-tag" id="case-id-tag" hidden></span>
+            </div>
+            <span class="confidence-readout" id="confidence-readout">0% calibrated</span>
+          </div>
+          <p class="diagnosis-meaning" id="diagnosis-meaning"></p>
+        </div>
+      </div>
+
+      <div class="panel review-banner" id="review-banner" role="status" hidden></div>
+
+      <div class="panel probs-card" id="probs-card" hidden>
+        <div class="prob-row" data-cls="normal">
+          <div class="prob-label-row">
+            <span>Normal</span>
+            <span class="prob-val" id="prob-val-normal">0.0%</span>
+          </div>
+          <div class="prob-track"><div class="prob-fill prob-normal" id="prob-bar-normal"></div></div>
+        </div>
+        <div class="prob-row" data-cls="benign">
+          <div class="prob-label-row">
+            <span>Benign</span>
+            <span class="prob-val" id="prob-val-benign">0.0%</span>
+          </div>
+          <div class="prob-track"><div class="prob-fill prob-benign" id="prob-bar-benign"></div></div>
+        </div>
+        <div class="prob-row" data-cls="malignant">
+          <div class="prob-label-row">
+            <span>Malignant</span>
+            <span class="prob-val" id="prob-val-malignant">0.0%</span>
+          </div>
+          <div class="prob-track"><div class="prob-fill prob-malignant" id="prob-bar-malignant"></div></div>
+        </div>
+      </div>
+
+      <div class="panel meta-card" id="meta-card" hidden>
+        <div class="meta-row">
+          <span>Lesion area</span>
+          <span class="meta-val" id="meta-area">0.0%</span>
+        </div>
+        <div class="meta-row">
+          <span>Inference time</span>
+          <span class="meta-val" id="meta-time">-</span>
+        </div>
+        <div class="meta-row" id="meta-gt-row" hidden>
+          <span>Dataset label</span>
+          <span class="meta-val" id="meta-gt-label">-</span>
+        </div>
+      </div>
+
+      <p class="disclaimer">Educational project only. Not a medical device.</p>
+    </aside>
+  </main>
+
+  <section class="triage-section" aria-label="Triage queue">
+    <div class="panel triage-panel">
+      <div class="triage-header">
+        <h2 class="triage-title">Triage</h2>
+        <div class="triage-filters" role="group" aria-label="Filter by triage priority">
+          <button type="button" class="chip active" data-filter="all" aria-pressed="true">
+            All <span class="filter-count" id="count-all">0</span>
+          </button>
+          <button type="button" class="chip" data-filter="urgent" aria-pressed="false">
+            Urgent <span class="filter-count" id="count-urgent">0</span>
+          </button>
+          <button type="button" class="chip" data-filter="review" aria-pressed="false">
+            Review <span class="filter-count" id="count-review">0</span>
+          </button>
+          <button type="button" class="chip" data-filter="routine" aria-pressed="false">
+            Routine <span class="filter-count" id="count-routine">0</span>
+          </button>
+          <button type="button" class="chip" data-filter="clear" aria-pressed="false">
+            Clear <span class="filter-count" id="count-clear">0</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="triage-list" id="triage-list">
+        <p class="triage-empty">No saved scans</p>
+      </div>
+    </div>
+  </section>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>
