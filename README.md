@@ -60,12 +60,8 @@ If the hosted Cloud Run API is offline, blocked, or you want 100% local/offline 
    ```bash
    uvicorn api.server:app --host 127.0.0.1 --port 8080
    ```
-   - If `onnx_models/` is already present locally, the server loads it immediately with no network download.
-   - If `onnx_models/` is missing, `api/server.py` automatically downloads the 5 model artifacts from Hugging Face (`SalvatoreBenedict/breast-usg-onnx`).
-   - For strictly air-gapped runs when `onnx_models/` is already on disk, disable Hugging Face lookup:
-     - **PowerShell:** `$env:HF_MODEL_REPO=""; uvicorn api.server:app --host 127.0.0.1 --port 8080`
-     - **Bash / zsh:** `HF_MODEL_REPO="" uvicorn api.server:app --host 127.0.0.1 --port 8080`
-   - If neither Cloud Run nor Hugging Face is reachable and you do not have `onnx_models/` yet, train locally and run `python -m src.export_onnx` (see [Retraining With New Data](#retraining-with-new-data)).
+   - `api/server.py` loads the 5 model files directly from local `onnx_models/` (`busi_classifier.onnx`, `busi_segmenter.onnx`, `gradcam_head.npz`, `calibration.json`, `checksums.json`) with zero internet calls.
+   - If you do not have `onnx_models/*.onnx` on disk yet, train locally and run `python -m src.export_onnx` (see [Retraining With New Data](#retraining-with-new-data)).
 3. **Verify the local API is healthy:**
    Open `http://127.0.0.1:8080/health` and confirm:
    ```json
@@ -157,18 +153,33 @@ python -m src.export_onnx          # Exports 5 files into onnx_models/
 
 ---
 
-## Deploying Updated Models to Hugging Face & Google Cloud Run
+## Deploying Updated Models to Google Cloud Run
 
-Because `api/Dockerfile` bakes model weights from Hugging Face (`SalvatoreBenedict/breast-usg-onnx`) at build time:
+`api/Dockerfile` copies your local `onnx_models/` bundle directly into the container image (and `.dockerignore` keeps `dataset/`, `saved_models/`, and local outputs out of the build context):
 
-1. **Upload the updated `onnx_models/` bundle to Hugging Face:**
+1. **Export your updated ONNX bundle locally:**
    ```bash
-   pip install huggingface_hub
-   hf auth login
-   hf upload SalvatoreBenedict/breast-usg-onnx ./onnx_models . --commit-message "Update ONNX models"
+   python -m src.export_onnx
    ```
-2. **Rebuild and deploy to Cloud Run (`asia-southeast1`):**
-   Build with `--no-cache` using `api/Dockerfile` (so Docker downloads the newly uploaded Hugging Face weights instead of using a cached layer), push to Artifact Registry, and run:
+2. **Build and push the container image to Artifact Registry** *(from the repo root)*:
+   - **Option 1 — Cloud Build (PowerShell):**
+     ```powershell
+     $PROJECT_ID = (gcloud config get-value project)
+     $IMAGE = "asia-southeast1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/breast-usg-api:latest"
+     gcloud builds submit --region=asia-southeast1 --config=- . @"
+     steps:
+     - name: 'gcr.io/cloud-builders/docker'
+       args: ['build', '--no-cache', '-f', 'api/Dockerfile', '-t', '$IMAGE', '.']
+     images:
+     - '$IMAGE'
+     "@
+     ```
+   - **Option 2 — Local Docker:**
+     ```bash
+     docker build --no-cache -f api/Dockerfile -t asia-southeast1-docker.pkg.dev/<YOUR_PROJECT_ID>/cloud-run-source-deploy/breast-usg-api:latest .
+     docker push asia-southeast1-docker.pkg.dev/<YOUR_PROJECT_ID>/cloud-run-source-deploy/breast-usg-api:latest
+     ```
+3. **Deploy to Cloud Run (`asia-southeast1`):**
    ```bash
    gcloud run deploy breast-usg-api \
      --image=asia-southeast1-docker.pkg.dev/<YOUR_PROJECT_ID>/cloud-run-source-deploy/breast-usg-api:latest \
@@ -179,7 +190,7 @@ Because `api/Dockerfile` bakes model weights from Hugging Face (`SalvatoreBenedi
      --cpu=2 \
      --port=8080
    ```
-3. **Verify `/health`:** confirm `https://breast-usg-api-qvlnar2aza-as.a.run.app/health` returns `"status": "ok"` and `"models_loaded": true`.
+4. **Verify `/health`:** confirm `https://breast-usg-api-qvlnar2aza-as.a.run.app/health` returns `"status": "ok"` and `"models_loaded": true`.
 
 ---
 
@@ -203,6 +214,6 @@ Because `api/Dockerfile` bakes model weights from Hugging Face (`SalvatoreBenedi
 | `launch_app.bat` | Windows one-click launcher (`launch_app.bat --check` for health verification) |
 | `app.py` | Alternative Streamlit web interface (supports hosted API or `BUSI_API_URL=local`) |
 | `splits/` | Tracked `train.txt`, `val.txt`, `test.txt` manifests |
-| `tests/test_pipeline.py` | Unit & API test suite (`40` tests) |
+| `tests/test_pipeline.py` | Unit & API test suite (`41` tests) |
 
 > **Medical Disclaimer:** This project was developed for academic research and coursework. It is **not** a certified medical device and must not be used for direct clinical diagnosis.

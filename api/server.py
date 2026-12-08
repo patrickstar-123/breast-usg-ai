@@ -41,7 +41,7 @@ def _encode_float_map_png_b64(arr):
 
 @asynccontextmanager
 async def lifespan(app_instance: FastAPI):
-    hf_repo = os.getenv("HF_MODEL_REPO", "SalvatoreBenedict/breast-usg-onnx")
+    hf_repo = os.getenv("HF_MODEL_REPO")
     hf_revision = os.getenv("HF_MODEL_REVISION", "main")
     hf_token = os.getenv("HF_TOKEN")
 

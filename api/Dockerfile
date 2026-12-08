@@ -18,11 +18,11 @@ RUN pip install --no-cache-dir --upgrade pip && \
 COPY --chown=user:user src ./src
 COPY --chown=user:user api ./api
 COPY --chown=user:user web ./web
-RUN mkdir -p onnx_models && chown -R user:user /home/user/app
+# Bake the local ONNX bundle directly into the image for Google Cloud Run cold starts
+COPY --chown=user:user onnx_models ./onnx_models
+RUN chown -R user:user /home/user/app
 
 USER user
-# Bake the verified ONNX bundle into the image so Cloud Run cold starts have zero network download
-RUN python -c "from src.onnx_predictor import ensure_model_files; ensure_model_files('onnx_models', hf_repo='SalvatoreBenedict/breast-usg-onnx')"
 
 EXPOSE 8080
 
