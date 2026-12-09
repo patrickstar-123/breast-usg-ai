@@ -1,4 +1,4 @@
 {
-  "busi_classifier.onnx": "2f1390d54495f8f9125fc1940cdd5b9128ffc507da86f4a46af98a63bc46e75a",
-  "busi_segmenter.onnx": "6ec698b68ee666d9181d0460ed8b6d1c9cabcb3d80d8adc02069c3d9f6042469"
+  "busi_classifier.onnx": "bf7191a5d6665ca840ff0ff7921da77d0ab132f7a9606491bd077793285913b6",
+  "busi_segmenter.onnx": "9692af4a5a921b9be626c124ac355bb9b281f69663568529dc0ae5f3ecc0798f"
 }

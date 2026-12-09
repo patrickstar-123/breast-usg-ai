@@ -1,49 +1,15 @@
 {
-  "model_file": "saved_models\\busi_segmenter.keras",
-  "model_sha256": "5ca28c8d2dd74cbf611a4137ecfa14011f96c2d180d29a8039813214b7e21481",
-  "backbone": "MobileNetV2",
-  "pretrained": true,
-  "tta": true,
-  "min_blob_pixels": 120,
-  "parameters": 7230881,
-  "images": {
-    "busi_train": 530,
-    "busbra_extra": 1874,
-    "validation": 94,
-    "test": 156
-  },
-  "epochs_run": {
-    "head": 12,
-    "fine_tune": 13
-  },
-  "best_epoch": 19,
-  "best_val_seg_score": 0.6981703566601624,
-  "best_val_lesion_dice": 0.7435753630688537,
-  "training_minutes": 43.2,
-  "threshold": 0.5,
+  "backbone": "EfficientNetV2-S U-Net (5-fold ONNX)",
   "test": {
     "lesion_images": 130,
-    "lesion_dice": 0.7702025198837794,
-    "lesion_iou": 0.6794388663206051,
-    "lesion_dice_median": 0.8851914322231582,
-    "lesion_missed_pct": 6.153846153846154,
+    "lesion_dice": 0.8082098088430528,
+    "lesion_iou": 0.7335789989532097,
+    "lesion_dice_median": 0.9112795547216935,
+    "lesion_missed_pct": 7.6923076923076925,
     "normal_images": 26,
-    "normal_left_empty_pct": 80.76923076923077,
-    "normal_mean_false_area_pct": 2.548041820526123,
-    "benign_dice": 0.8038116354328465,
-    "benign_iou": 0.7254098131924364,
-    "malignant_dice": 0.6997834206381152,
-    "malignant_iou": 0.5831187871605776
-  },
-  "settings": {
-    "epochs_head": 12,
-    "epochs_finetune": 15,
-    "batch_size": 16,
-    "base_filters": 16,
-    "lr_head": 0.001,
-    "lr_finetune": 0.0001,
-    "extra_per_epoch": 600,
-    "no_pretrained": false,
-    "no_extra_data": false
+    "normal_left_empty_pct": 73.07692307692307,
+    "normal_mean_false_area_pct": 1.357759883950067,
+    "benign_dice": 0.8344166754251187,
+    "malignant_dice": 0.7533001836234866
   }
 }

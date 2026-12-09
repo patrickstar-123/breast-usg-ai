@@ -3,6 +3,7 @@ import cv2
 import numpy as np
 
 IMG_SIZE = 256
+MORPH_DIM = 8
 CLASSES = ["normal", "benign", "malignant"]
 
 MASK_THRESHOLD = 0.5                     # a pixel counts as lesion when the segmenter is >50% sure
@@ -99,16 +100,124 @@ def filter_small_components(mask_prob, threshold=MASK_THRESHOLD, min_pixels=MIN_
     return clean, lesion_area, peak_prob
 
 
+def preprocess_full_clahe(image, apply_clahe=True):
+    """Validate/normalize an image to (H, W, 3) uint8 RGB with optional LAB CLAHE at native size."""
+    img = _to_rgb_uint8(image)
+    if apply_clahe:
+        img = apply_ultrasound_clahe(img)
+    return img
+
+
 def preprocess(image, apply_clahe=True):
     """Any image -> (256, 256, 3) float32 in 0..1, exactly like data_loader prepares training data.
 
     Accepts grayscale (H, W), (H, W, 1), RGB (H, W, 3) or RGBA (H, W, 4); uint8, uint16, or float.
     """
-    img = _to_rgb_uint8(image)
-    if apply_clahe:
-        img = apply_ultrasound_clahe(img)
+    img = preprocess_full_clahe(image, apply_clahe=apply_clahe)
     img = cv2.resize(img, (IMG_SIZE, IMG_SIZE))
     return img.astype(np.float32) / 255.0
+
+
+def extract_lesion_roi_and_morph(
+    full_rgb_uint8,
+    mask_prob_256,
+    out_size=IMG_SIZE,
+    pad_ratio=0.35,
+    min_crop_frac=0.35,
+    min_blob_pixels=64,
+):
+    """Extract a native-resolution square ROI crop and 8-d BI-RADS morphology vector."""
+    img = _to_rgb_uint8(full_rgb_uint8)
+    h_img, w_img = img.shape[:2]
+
+    prob = np.asarray(mask_prob_256, dtype=np.float32)
+    if prob.ndim == 4:
+        prob = prob[0, ..., 0]
+    elif prob.ndim == 3:
+        prob = prob[..., 0] if prob.shape[-1] == 1 else prob[0]
+    mh, mw = prob.shape
+
+    clean_mask, lesion_area, peak_prob = filter_small_components(
+        prob, threshold=MASK_THRESHOLD, min_pixels=min_blob_pixels
+    )
+
+    if clean_mask.any():
+        fg = clean_mask
+    elif float(prob.max()) > 0.25:
+        fg = prob > 0.25
+    else:
+        fg = None
+
+    if fg is not None and fg.any():
+        ys, xs = np.where(fg)
+        y1 = float(ys.min()) / mh * h_img
+        y2 = float(ys.max() + 1) / mh * h_img
+        x1 = float(xs.min()) / mw * w_img
+        x2 = float(xs.max() + 1) / mw * w_img
+        cy = 0.5 * (y1 + y2)
+        cx = 0.5 * (x1 + x2)
+        side = max(y2 - y1, x2 - x1) * (1.0 + 2.0 * float(pad_ratio))
+        side = max(side, float(min_crop_frac) * min(h_img, w_img))
+    else:
+        cy = 0.5 * h_img
+        cx = 0.5 * w_img
+        side = 0.75 * min(h_img, w_img)
+
+    side_h = min(float(h_img), side)
+    side_w = min(float(w_img), side)
+    top = int(round(max(0.0, min(h_img - side_h, cy - 0.5 * side_h))))
+    left = int(round(max(0.0, min(w_img - side_w, cx - 0.5 * side_w))))
+    bottom = min(h_img, max(top + 1, int(round(top + side_h))))
+    right = min(w_img, max(left + 1, int(round(left + side_w))))
+
+    crop = img[top:bottom, left:right]
+    roi = cv2.resize(crop, (int(out_size), int(out_size)), interpolation=cv2.INTER_LINEAR)
+    roi = roi.astype(np.float32) / 255.0
+
+    morph = np.zeros(MORPH_DIM, dtype=np.float32)
+    if clean_mask.any():
+        ys_c, xs_c = np.where(clean_mask)
+        bh = float(ys_c.max() - ys_c.min() + 1)
+        bw = float(xs_c.max() - xs_c.min() + 1)
+        aspect_ratio = min(bh / max(bw, 1.0), 3.0) / 3.0
+
+        contours, _ = cv2.findContours(
+            clean_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+        if contours:
+            largest = max(contours, key=cv2.contourArea)
+            area_c = float(cv2.contourArea(largest))
+            hull = cv2.convexHull(largest)
+            hull_area = float(cv2.contourArea(hull))
+            perim = float(cv2.arcLength(largest, True))
+            solidity = float(np.clip(area_c / max(hull_area, 1.0), 0.0, 1.0))
+            circularity = float(np.clip(4.0 * np.pi * area_c / max(perim * perim, 1.0), 0.0, 1.0))
+        else:
+            solidity = 0.0
+            circularity = 0.0
+
+        img_small = cv2.resize(img, (mw, mh), interpolation=cv2.INTER_AREA)
+        luma = img_small.mean(axis=-1)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+        dilated = cv2.dilate(clean_mask.astype(np.uint8), kernel) > 0
+        ring = dilated & (~clean_mask)
+        if ring.any():
+            border_contrast = float(
+                np.clip((luma[ring].mean() - luma[clean_mask].mean()) / 255.0, -1.0, 1.0)
+            )
+        else:
+            border_contrast = 0.0
+
+        morph[0] = 1.0
+        morph[1] = float(np.log1p(lesion_area * 100.0) / 5.0)
+        morph[2] = float(np.clip(peak_prob, 0.0, 1.0))
+        morph[3] = float(np.clip(prob[clean_mask].mean(), 0.0, 1.0))
+        morph[4] = float(aspect_ratio)
+        morph[5] = solidity
+        morph[6] = circularity
+        morph[7] = border_contrast
+
+    return roi, morph
 
 
 def overlay(image, mask, color=(230, 57, 70), alpha=0.35):

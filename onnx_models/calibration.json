@@ -1,6 +1,6 @@
 {
   "benign_malignant_review_threshold": 0.1,
-  "min_blob_pixels": 64,
+  "min_blob_pixels": 160,
   "min_confidence": 0.6,
   "min_confidence_by_class": {
     "benign": 0.55,
@@ -9,12 +9,12 @@
   },
   "min_lesion_area": 0.002,
   "min_peak_mask_prob": 0.7,
-  "temperature": 1.126604,
-  "val_ece_after": 0.052344,
-  "val_ece_before": 0.071167,
-  "val_malignant_unflagged_errors": 2,
-  "val_nll_after": 0.482885,
-  "val_nll_before": 0.485739,
-  "val_normal_flagged_pct": 37.5,
-  "val_total_flagged_pct": 38.3
+  "temperature": 0.82993,
+  "val_ece_after": 0.041226,
+  "val_ece_before": 0.058034,
+  "val_malignant_unflagged_errors": 7,
+  "val_nll_after": 0.356142,
+  "val_nll_before": 0.364349,
+  "val_normal_flagged_pct": 20.56,
+  "val_total_flagged_pct": 19.39
 }

@@ -1,90 +1,45 @@
 {
-  "model_file": "saved_models\\busi_classifier.keras",
-  "model_sha256": "94aca32e02006b6d7b313a611b8232eee08a339e56f21640f594eddcaf93459b",
-  "backbone": "EfficientNetV2B0",
-  "mask_guided": true,
-  "tta": true,
-  "pretrained": true,
-  "calibration": {
-    "temperature": 1.126604,
-    "val_nll_before": 0.485739,
-    "val_nll_after": 0.482885,
-    "val_ece_before": 0.071167,
-    "val_ece_after": 0.052344,
-    "min_blob_pixels": 64,
-    "min_confidence": 0.6,
-    "min_confidence_by_class": {
-      "normal": 0.6,
-      "benign": 0.55,
-      "malignant": 0.55
-    },
-    "benign_malignant_review_threshold": 0.1,
-    "min_lesion_area": 0.002,
-    "min_peak_mask_prob": 0.7,
-    "val_malignant_unflagged_errors": 2,
-    "val_normal_flagged_pct": 37.5,
-    "val_total_flagged_pct": 38.3
-  },
-  "images": {
-    "busi_train": 530,
-    "busbra_extra": 1874,
-    "validation": 94,
-    "test": 156
-  },
-  "epochs_run": {
-    "head": 12,
-    "fine_tune": 7
-  },
-  "training_minutes": 6.0,
+  "backbone": "Dual-View Mask-Guided GPU Ensemble (ONNX)",
   "test": {
-    "accuracy": 0.8333333333333334,
-    "macro_f1": 0.8165798908017582,
+    "accuracy": 0.8782051282051282,
+    "macro_f1": 0.847890332278836,
     "per_class": {
       "normal": {
-        "precision": 0.8695652173913043,
-        "recall": 0.7692307692307693,
-        "f1-score": 0.8163265306122449,
+        "precision": 0.7916666666666666,
+        "recall": 0.7307692307692307,
+        "f1-score": 0.76,
         "support": 26.0
       },
       "benign": {
-        "precision": 0.8571428571428571,
-        "recall": 0.8863636363636364,
-        "f1-score": 0.8715083798882681,
+        "precision": 0.9010989010989011,
+        "recall": 0.9318181818181818,
+        "f1-score": 0.9162011173184358,
         "support": 88.0
       },
       "malignant": {
-        "precision": 0.7619047619047619,
-        "recall": 0.7619047619047619,
-        "f1-score": 0.7619047619047619,
+        "precision": 0.8780487804878049,
+        "recall": 0.8571428571428571,
+        "f1-score": 0.8674698795180723,
         "support": 42.0
       }
     },
     "malignant_called_normal": 0,
     "confusion_matrix": [
       [
-        20,
+        19,
         3,
-        3
+        4
       ],
       [
-        3,
-        78,
-        7
+        5,
+        82,
+        1
       ],
       [
         0,
-        10,
-        32
+        6,
+        36
       ]
     ]
-  },
-  "settings": {
-    "epochs_head": 12,
-    "epochs_finetune": 12,
-    "batch_size": 16,
-    "extra_per_epoch": 600,
-    "segmenter_path": "saved_models\\busi_segmenter.keras",
-    "no_pretrained": false,
-    "no_extra_data": false
   }
 }

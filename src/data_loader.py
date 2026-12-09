@@ -6,6 +6,7 @@ import numpy as np
 from sklearn.model_selection import train_test_split
 
 from src.download_busbra import DEFAULT_OUT_DIR as DEFAULT_BUSBRA_DIR, find_busbra_root
+from src.download_busuclm import DEFAULT_OUT_DIR as DEFAULT_BUSUCLM_DIR, find_busuclm_root
 from src.image_utils import CLASSES, IMG_SIZE, preprocess
 
 SEED = 42
@@ -213,6 +214,11 @@ def _read_split_manifests(dataset_dir, splits_dir):
     return split_entries
 
 
+def load_busi_split_paths(dataset_dir="dataset", splits_dir=DEFAULT_SPLITS_DIR):
+    """Return split entries {split: [(rel_path, abs_path, label_idx), ...]} from splits_dir."""
+    return _read_split_manifests(dataset_dir, splits_dir)
+
+
 def load_busi_splits(
     dataset_dir="dataset",
     splits_dir=DEFAULT_SPLITS_DIR,
@@ -300,15 +306,21 @@ def _resolve_busbra_mask_path(masks_dir, img_id):
     return None
 
 
-def load_busbra_extra(extra_dir=DEFAULT_BUSBRA_DIR, exclude_hashes=None, max_hamming=8):
+def load_busbra_extra(
+    extra_dir=DEFAULT_BUSBRA_DIR,
+    exclude_hashes=None,
+    max_hamming=8,
+    return_paths=False,
+):
     """Load BUS-BRA images and masks for training only, filtering near-duplicates of exclude_hashes."""
     root = find_busbra_root(extra_dir)
     if root is None:
-        return (
+        empty = (
             np.empty((0, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32),
             np.empty((0, IMG_SIZE, IMG_SIZE, 1), dtype=np.float32),
             np.empty((0,), dtype=np.int32),
         )
+        return (*empty, []) if return_paths else empty
 
     csv_path = os.path.join(root, "bus_data.csv")
     images_dir = os.path.join(root, "Images")
@@ -318,7 +330,7 @@ def load_busbra_extra(extra_dir=DEFAULT_BUSBRA_DIR, exclude_hashes=None, max_ham
     with open(csv_path, "r", encoding="utf-8", newline="") as f:
         rows = sorted(csv.DictReader(f), key=lambda r: r["ID"].strip())
 
-    images, masks, labels = [], [], []
+    images, masks, labels, paths = [], [], [], []
     excluded_dups = 0
     skipped = 0
 
@@ -355,16 +367,132 @@ def load_busbra_extra(extra_dir=DEFAULT_BUSBRA_DIR, exclude_hashes=None, max_ham
         images.append(proc)
         masks.append(np.expand_dims(m_bin, axis=-1))
         labels.append(CLASSES.index(pathology))
+        paths.append(img_path)
 
     print(
         f"BUS-BRA loaded: {len(images)} images "
         f"(excluded_near_dups={excluded_dups}, skipped={skipped})"
     )
-    return (
+    arrs = (
         np.array(images, dtype=np.float32),
         np.array(masks, dtype=np.float32),
         np.array(labels, dtype=np.int32),
     )
+    return (*arrs, paths) if return_paths else arrs
+
+
+def _find_subdir_ci(root, target_lower):
+    for name in os.listdir(root):
+        full = os.path.join(root, name)
+        if os.path.isdir(full) and name.lower() == target_lower:
+            return full
+    return None
+
+
+def _read_busuclm_info_csv(root):
+    info_path = os.path.join(root, "INFO.csv")
+    if not os.path.isfile(info_path):
+        return {}
+    meta = {}
+    with open(info_path, "r", encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f, delimiter=";"):
+            img_name = (row.get("Image") or "").strip()
+            if img_name:
+                meta[img_name] = {
+                    "doppler": (row.get("Doppler") or "no").strip().lower().startswith("y"),
+                    "combined": (row.get("Combined") or "no").strip().lower().startswith("y"),
+                }
+    return meta
+
+
+def load_busuclm_extra(
+    extra_dir=DEFAULT_BUSUCLM_DIR,
+    exclude_hashes=None,
+    max_hamming=8,
+    skip_doppler_combined=True,
+    return_paths=False,
+):
+    """Load BUS-UCLM images (normal/benign/malignant) and RGB-encoded lesion masks."""
+    root = find_busuclm_root(extra_dir)
+    if root is None:
+        empty = (
+            np.empty((0, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32),
+            np.empty((0, IMG_SIZE, IMG_SIZE, 1), dtype=np.float32),
+            np.empty((0,), dtype=np.int32),
+        )
+        return (*empty, []) if return_paths else empty
+
+    images_dir = _find_subdir_ci(root, "images")
+    masks_dir = _find_subdir_ci(root, "masks")
+    info_meta = _read_busuclm_info_csv(root) if skip_doppler_combined else {}
+    exclude_list = list(exclude_hashes) if exclude_hashes else []
+
+    filenames = sorted(
+        fn
+        for fn in os.listdir(images_dir)
+        if os.path.isfile(os.path.join(images_dir, fn)) and not fn.startswith(".")
+    )
+
+    images, masks, labels, paths = [], [], [], []
+    excluded_dups = 0
+    skipped = 0
+
+    for fn in filenames:
+        if info_meta:
+            row_meta = info_meta.get(fn)
+            if row_meta and (row_meta["doppler"] or row_meta["combined"]):
+                skipped += 1
+                continue
+
+        img_path = os.path.join(images_dir, fn)
+        mask_path = os.path.join(masks_dir, fn)
+        if not os.path.isfile(mask_path):
+            skipped += 1
+            continue
+
+        img = cv2.imread(img_path, cv2.IMREAD_COLOR)
+        mask_bgr = cv2.imread(mask_path, cv2.IMREAD_COLOR)
+        if img is None or mask_bgr is None:
+            raise ValueError(f"Failed to read BUS-UCLM sample: {img_path} / {mask_path}")
+
+        if exclude_list:
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            h = compute_dhash(gray)
+            if h is not None and any((h ^ ex).bit_count() <= max_hamming for ex in exclude_list):
+                excluded_dups += 1
+                continue
+
+        g_ch, r_ch = mask_bgr[..., 1], mask_bgr[..., 2]
+        has_red = bool(((r_ch > 127) & (r_ch > g_ch)).any())
+        has_green = bool(((g_ch > 127) & (g_ch >= r_ch)).any())
+        if has_red:
+            cls_name = "malignant"
+        elif has_green:
+            cls_name = "benign"
+        else:
+            cls_name = "normal"
+
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        proc = preprocess(rgb)
+        fg_bin = (mask_bgr.max(axis=-1) > 127).astype(np.uint8) * 255
+        m_resized = cv2.resize(fg_bin, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_NEAREST)
+        m_bin = (m_resized > 127).astype(np.float32)
+
+        images.append(proc)
+        masks.append(np.expand_dims(m_bin, axis=-1))
+        labels.append(CLASSES.index(cls_name))
+        paths.append(img_path)
+
+    print(
+        f"BUS-UCLM loaded: {len(images)} images "
+        f"(excluded_near_dups={excluded_dups}, skipped={skipped})"
+    )
+    arrs = (
+        np.array(images, dtype=np.float32),
+        np.array(masks, dtype=np.float32),
+        np.array(labels, dtype=np.int32),
+    )
+    return (*arrs, paths) if return_paths else arrs
 
 
 if __name__ == "__main__":

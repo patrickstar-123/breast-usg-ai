@@ -4,6 +4,7 @@ dataset/
 dataset_extra/
 saved_cases/
 saved_models/*.keras
+saved_models/gpu_ckpts/
 onnx_models/*.onnx
 onnx_models/*.npz
 __pycache__/

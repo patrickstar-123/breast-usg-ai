@@ -28,9 +28,11 @@ from src.data_loader import (
     load_busbra_extra,
     load_busi_dataset,
     load_busi_splits,
+    load_busuclm_extra,
     load_combined_mask,
 )
 from src.evaluate_pipeline import evaluate_system
+from src.image_utils import MORPH_DIM, extract_lesion_roi_and_morph, preprocess_full_clahe
 from src.model_io import load_keras_model, record_model_checksum
 from src.predictor import (
     BusiPredictor,
@@ -56,6 +58,10 @@ HAS_DATASET = all(os.path.isdir(os.path.join("dataset", c)) for c in CLASSES)
 HAS_MODELS = all(
     os.path.exists(os.path.join("saved_models", f))
     for f in ("busi_classifier.keras", "busi_segmenter.keras")
+)
+HAS_ONNX_MODELS = all(
+    os.path.exists(os.path.join("onnx_models", f))
+    for f in ("busi_classifier.onnx", "busi_segmenter.onnx")
 )
 
 ONES = tf.ones((1, 4, 4, 1))                                                     # 16 lesion pixels
@@ -563,6 +569,65 @@ def test_load_busbra_extra_filters_near_duplicates(tmp_path):
     assert y.tolist() == [CLASSES.index("malignant")]
 
 
+def test_extract_lesion_roi_and_morph():
+    rng = np.random.default_rng(12)
+    full = preprocess_full_clahe(rng.integers(30, 180, (360, 480, 3), dtype=np.uint8))
+
+    # Empty mask fallback -> center crop + zero morphology
+    empty_mask = np.zeros((IMG_SIZE, IMG_SIZE), dtype=np.float32)
+    roi_e, morph_e = extract_lesion_roi_and_morph(full, empty_mask)
+    assert roi_e.shape == (IMG_SIZE, IMG_SIZE, 3) and roi_e.dtype == np.float32
+    assert 0.0 <= float(roi_e.min()) and float(roi_e.max()) <= 1.0
+    assert morph_e.shape == (MORPH_DIM,) and np.all(morph_e == 0.0)
+
+    # Lesion zoom + exact H-flip morphology symmetry
+    les_mask = np.zeros((IMG_SIZE, IMG_SIZE), dtype=np.float32)
+    les_mask[80:140, 100:150] = 0.92
+    roi_l, morph_l = extract_lesion_roi_and_morph(full, les_mask)
+    roi_f, morph_f = extract_lesion_roi_and_morph(full[:, ::-1, :], les_mask[:, ::-1])
+    assert roi_l.shape == (IMG_SIZE, IMG_SIZE, 3) and roi_f.shape == (IMG_SIZE, IMG_SIZE, 3)
+    assert morph_l[0] == 1.0 and morph_l[1] > 0.0 and morph_l[4] > 0.0
+    np.testing.assert_allclose(morph_l, morph_f, atol=1e-5)
+
+
+def test_load_busuclm_extra_rgb_masks_and_dhash(tmp_path):
+    root = tmp_path / "bus_uclm"
+    (root / "images").mkdir(parents=True)
+    (root / "masks").mkdir(parents=True)
+
+    rng = np.random.default_rng(21)
+    dup_img = rng.integers(0, 256, (100, 120, 3), dtype=np.uint8)
+    norm_img = rng.integers(0, 256, (100, 120, 3), dtype=np.uint8)
+    ben_img = rng.integers(0, 256, (100, 120, 3), dtype=np.uint8)
+    mal_img = rng.integers(0, 256, (100, 120, 3), dtype=np.uint8)
+
+    m_norm = np.zeros((100, 120, 3), dtype=np.uint8)
+    m_ben = np.zeros((100, 120, 3), dtype=np.uint8)
+    m_ben[25:65, 30:70, 1] = 255   # Green channel in BGR -> benign
+    m_mal = np.zeros((100, 120, 3), dtype=np.uint8)
+    m_mal[25:65, 30:70, 2] = 255   # Red channel in BGR -> malignant
+
+    cv2.imwrite(str(root / "images" / "case_dup.png"), dup_img)
+    cv2.imwrite(str(root / "masks" / "case_dup.png"), m_ben)
+    cv2.imwrite(str(root / "images" / "case_norm.png"), norm_img)
+    cv2.imwrite(str(root / "masks" / "case_norm.png"), m_norm)
+    cv2.imwrite(str(root / "images" / "case_ben.png"), ben_img)
+    cv2.imwrite(str(root / "masks" / "case_ben.png"), m_ben)
+    cv2.imwrite(str(root / "images" / "case_mal.png"), mal_img)
+    cv2.imwrite(str(root / "masks" / "case_mal.png"), m_mal)
+
+    exclude = {compute_dhash(cv2.cvtColor(dup_img, cv2.COLOR_BGR2GRAY))}
+    X, M, y = load_busuclm_extra(extra_dir=str(tmp_path), exclude_hashes=exclude, max_hamming=6)
+    assert len(X) == 3
+    assert M.shape == (3, IMG_SIZE, IMG_SIZE, 1)
+    assert y.tolist() == [
+        CLASSES.index("benign"),
+        CLASSES.index("malignant"),
+        CLASSES.index("normal"),
+    ]
+    assert M[2].sum() == 0.0 and M[0].sum() > 0.0 and M[1].sum() > 0.0
+
+
 def test_fastapi_health_predict_auth_and_errors():
     import io
     from fastapi.testclient import TestClient
@@ -890,3 +955,25 @@ def test_trained_models_on_a_real_malignant_image():
     result = BusiPredictor().predict(image)
     assert result["label"] in CLASSES
     assert result["mask"].shape == image.shape[:2]
+
+
+@pytest.mark.skipif(
+    not (HAS_DATASET and HAS_ONNX_MODELS),
+    reason="needs dataset/ and exported ONNX models",
+)
+def test_onnx_predictor_on_real_malignant_image():
+    import glob
+    from src.onnx_predictor import OnnxBusiPredictor
+
+    path = sorted(
+        p for p in glob.glob(os.path.join("dataset", "malignant", "*.png")) if "_mask" not in p
+    )[0]
+    image = cv2.cvtColor(cv2.imread(path), cv2.COLOR_BGR2RGB)
+    predictor = OnnxBusiPredictor(warmup=False)
+    result = predictor.predict(image, return_gradcam=True)
+    assert result["label"] in CLASSES
+    assert sum(result["probabilities"].values()) == pytest.approx(1.0, abs=1e-4)
+    assert result["mask"].shape == image.shape[:2] and result["mask"].dtype == bool
+    assert result["gradcam"].shape == image.shape[:2]
+    assert 0.0 <= float(result["gradcam"].min()) and float(result["gradcam"].max()) <= 1.0
+    assert result["calibrated"] is True

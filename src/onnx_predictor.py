@@ -17,8 +17,10 @@ from src.image_utils import (
     MIN_LESION_AREA,
     MIN_PEAK_MASK_PROB,
     disagreement_note,
+    extract_lesion_roi_and_morph,
     filter_small_components,
     preprocess,
+    preprocess_full_clahe,
 )
 from src.model_io import CHECKSUMS_FILENAME, verify_model_checksum
 
@@ -174,7 +176,19 @@ class OnnxBusiPredictor:
         if warmup:
             dummy_img = np.zeros((1, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32)
             self.seg_session.run(None, {self.seg_input: dummy_img})
-            if len(self.cls_inputs) == 2:
+            if len(self.cls_inputs) == 4:
+                dummy_mask = np.zeros((1, IMG_SIZE, IMG_SIZE, 1), dtype=np.float32)
+                dummy_morph = np.zeros((1, 8), dtype=np.float32)
+                self.cls_session.run(
+                    None,
+                    {
+                        self.cls_inputs[0]: dummy_img,
+                        self.cls_inputs[1]: dummy_mask,
+                        self.cls_inputs[2]: dummy_img,
+                        self.cls_inputs[3]: dummy_morph,
+                    },
+                )
+            elif len(self.cls_inputs) == 2:
                 dummy_mask = np.zeros((1, IMG_SIZE, IMG_SIZE, 1), dtype=np.float32)
                 self.cls_session.run(
                     None, {self.cls_inputs[0]: dummy_img, self.cls_inputs[1]: dummy_mask}
@@ -184,12 +198,16 @@ class OnnxBusiPredictor:
 
     @property
     def gradcam_available(self):
-        return self.gradcam_head is not None and "conv_out" in self.cls_outputs
+        return "gradcam_all" in self.cls_outputs or (
+            self.gradcam_head is not None and "conv_out" in self.cls_outputs
+        )
 
     def predict(self, image, return_gradcam=False):
         original = np.asarray(image)
         height, width = original.shape[:2]
-        x = preprocess(original)[None]
+        full_clahe = preprocess_full_clahe(original)
+        x = cv2.resize(full_clahe, (IMG_SIZE, IMG_SIZE)).astype(np.float32) / 255.0
+        x = x[None]
         x_pair = np.concatenate([x, x[:, :, ::-1, :]], axis=0)
 
         seg_out = self.seg_session.run(None, {self.seg_input: x_pair})[0]
@@ -198,7 +216,21 @@ class OnnxBusiPredictor:
             mask_prob, threshold=MASK_THRESHOLD, min_pixels=self.min_blob_pixels
         )
 
-        if len(self.cls_inputs) == 2:
+        if len(self.cls_inputs) == 4:
+            m0 = mask_prob[None, ..., None]
+            m1 = mask_prob[:, ::-1][None, ..., None]
+            mask_pair = np.concatenate([m0, m1], axis=0)
+            roi0, morph0 = extract_lesion_roi_and_morph(full_clahe, mask_prob)
+            roi1, morph1 = extract_lesion_roi_and_morph(full_clahe[:, ::-1, :], mask_prob[:, ::-1])
+            roi_pair = np.stack([roi0, roi1], axis=0).astype(np.float32)
+            morph_pair = np.stack([morph0, morph1], axis=0).astype(np.float32)
+            cls_feed = {
+                self.cls_inputs[0]: x_pair,
+                self.cls_inputs[1]: mask_pair,
+                self.cls_inputs[2]: roi_pair,
+                self.cls_inputs[3]: morph_pair,
+            }
+        elif len(self.cls_inputs) == 2:
             m0 = mask_prob[None, ..., None]
             m1 = mask_prob[:, ::-1][None, ..., None]
             mask_pair = np.concatenate([m0, m1], axis=0)
@@ -242,14 +274,18 @@ class OnnxBusiPredictor:
             "temperature": self.temperature,
         }
         if return_gradcam and self.gradcam_available:
-            cam = compute_analytical_gradcam(
-                cls_map["conv_out"][:1],
-                class_idx,
-                self.gradcam_head["w1"],
-                self.gradcam_head["b1"],
-                self.gradcam_head["w2"],
-                probs=raw_probs_pair[0],
-                mask_prob=mask_prob,
-            )
+            if "gradcam_all" in cls_map:
+                cam_small = np.clip(cls_map["gradcam_all"][0, class_idx], 0.0, 1.0).astype(np.float32)
+                cam = cv2.resize(cam_small, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_LINEAR)
+            else:
+                cam = compute_analytical_gradcam(
+                    cls_map["conv_out"][:1],
+                    class_idx,
+                    self.gradcam_head["w1"],
+                    self.gradcam_head["b1"],
+                    self.gradcam_head["w2"],
+                    probs=raw_probs_pair[0],
+                    mask_prob=mask_prob,
+                )
             result["gradcam"] = cv2.resize(cam, (width, height), interpolation=cv2.INTER_LINEAR)
         return result

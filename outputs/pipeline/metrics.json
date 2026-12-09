@@ -1,16 +1,17 @@
 {
   "test_images": 156,
-  "classifier_accuracy": 0.8333333333333334,
+  "classifier_accuracy": 0.8782051282051282,
   "malignant_called_normal": 0,
   "malignant_called_normal_but_flagged": 0,
-  "lesions_called_normal": 3,
-  "lesions_called_normal_but_flagged": 2,
-  "lesions_missed_by_whole_system": 1,
+  "lesions_called_normal": 5,
+  "lesions_called_normal_but_flagged": 1,
+  "lesions_missed_by_whole_system": 4,
   "malignant_missed_by_whole_system": 0,
   "normal_images_flagged": 3,
   "normal_images": 26,
-  "all_images_flagged_for_review": 45,
-  "classifier_wrong": 26,
-  "classifier_wrong_without_review": 12,
-  "malignant_called_benign_without_review": 1
+  "all_images_flagged_for_review": 32,
+  "classifier_wrong": 19,
+  "classifier_wrong_without_review": 11,
+  "malignant_called_benign_without_review": 1,
+  "mean_cpu_ms": 667.4
 }
